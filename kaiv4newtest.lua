@@ -1802,50 +1802,6 @@ end
         return false, nil
     end
 
-    -- AUTO-LEAVE OVERCROWDED FULL MOON SERVER
-    -- Target API still selects 2..7 players.  In a server we count extra members
-    -- belonging to THIS group separately; their arrival must not make HopFM
-    -- abandon its own Main/Helpers and start an infinite hop loop.
-    -- Example: 7 total players including HopFM -> within limit;
-    -- 6 unrelated players + 2 group members -> effective count 7, within limit.
-    local FM_MAX_SERVER_PLAYERS = math.max(2, math.floor(tonumber(CFG["FM Max Server Players"]) or 7))
-    local FM_CROWD_CONFIRM_SECONDS = 4  -- ignore short population spikes
-
-    local function getFMCrowdState()
-        local live = Players:GetPlayers()
-        local sameGroupNames = {}
-        for name in pairs(MY_HelperSet) do
-            sameGroupNames[tostring(name):lower()] = true
-        end
-        sameGroupNames[USERNAME:lower()] = true
-
-        -- Count same-group mains too, using the existing cached /v4info data.
-        -- If that API is unavailable, known local helpers still remain exempt.
-        local v4 = fetchV4InfoAccounts()
-        local group = tostring(MY_GROUP_NOTE or ""):lower()
-        if group ~= "" and type(v4) == "table" then
-            for name, info in pairs(v4) do
-                if type(info) == "table" then
-                    local grp = tostring(info.groupid or info.groupId or info.GroupId or ""):lower()
-                    local jid = tostring(info.jobid or info.jobId or info.JobId or "")
-                    if grp == group and jid == tostring(game.JobId) then
-                        sameGroupNames[tostring(name):lower()] = true
-                    end
-                end
-            end
-        end
-
-        local groupInServer = 0
-        for _, p in ipairs(live) do
-            if sameGroupNames[p.Name:lower()] then groupInServer = groupInServer + 1 end
-        end
-        -- Subtract group members besides ourselves; they were not outsiders
-        -- occupying the initial capacity for which the 2..7 API was chosen.
-        local effectivePlayers = #live - math.max(0, groupInServer - 1)
-        return effectivePlayers > FM_MAX_SERVER_PLAYERS,
-               #live, effectivePlayers, groupInServer
-    end
-
     -- Dat cho cua cac group khac (jobid -> { group, user }) con han
     local function readOtherReservations()
         local out = {}
@@ -2356,59 +2312,27 @@ end
             local _intrKey    = ""
             local _blockedAt  = 0
             local _blockedCache = {}
-            local _crowdedSince = nil
-            local _crowdForcedLeave = false -- stays true until a successful hop/re-exec
 
             while task.wait(0.25) do
                 local nowTick = tick()
                 refreshPresence()
 
-                -- 1) Keep the reference's cross-group departure rule.
-                -- Also leave an overcrowded server, even if it is currently Full Moon.
+                -- 1) Helper group khac co trong server nay khong, va minh co phai roi khong
                 local intr = findIntruders()
                 local leave, who = shouldLeave(intr)
-                local crowded, playerCount, effectiveCount, sameGroupCount = getFMCrowdState()
-                if crowded then
-                    _crowdedSince = _crowdedSince or nowTick
-                    if not _crowdForcedLeave and nowTick - _crowdedSince >= FM_CROWD_CONFIRM_SECONDS then
-                        _crowdForcedLeave = true
-                        warn(string.format(
-                            "[JoinV4][HopFM] Server qua dong: %d nguoi (%d tinh cho gioi han %d, %d nguoi cung group) -> tim FM moi",
-                            playerCount, effectiveCount, FM_MAX_SERVER_PLAYERS, sameGroupCount
-                        ))
-                        -- Identical cleanup path to the reference's cross-group leave.
+
+                if leave then
+                    local key = who.name .. "@" .. tostring(game.JobId)
+                    if _intrKey ~= key then
+                        _intrKey = key
+                        warn("[JoinV4][HopFM] Helper group khac " .. who.name .. " (" .. who.group .. ") vao server -> group minh roi sang FM khac")
                         writeHopFMJobIdFile("")
                         clearReservation()
                         fmJoinedCache[game.JobId] = os.time()
                         lastFmApiResult = nil
-                        lastFmApiAt = 0
                         lastHopT = ""
                     end
-                else
-                    _crowdedSince = nil
-                end
-
-                if leave or _crowdForcedLeave then
-                    if leave then
-                        local key = who.name .. "@" .. tostring(game.JobId)
-                        if _intrKey ~= key then
-                            _intrKey = key
-                            warn("[JoinV4][HopFM] Helper group khac " .. who.name .. " (" .. who.group .. ") vao server -> group minh roi sang FM khac")
-                            writeHopFMJobIdFile("")
-                            clearReservation()
-                            fmJoinedCache[game.JobId] = os.time()
-                            lastFmApiResult = nil
-                            lastFmApiAt = 0
-                            lastHopT = ""
-                        end
-                        setStatus("Group khac vao server (" .. who.name .. ") - tim FM khac")
-                    else
-                        _intrKey = ""
-                        setStatus(string.format(
-                            "Server qua dong (%d/%d, group=%d) - searching next FM...",
-                            effectiveCount, FM_MAX_SERVER_PLAYERS, sameGroupCount
-                        ))
-                    end
+                    setStatus("Group khac vao server (" .. who.name .. ") - tim FM khac")
                 else
                     _intrKey = ""
                     if fmNowActive() then
