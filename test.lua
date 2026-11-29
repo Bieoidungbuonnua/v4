@@ -9120,78 +9120,40 @@ end)
     end
 
     -- HTTP
-    local apiState = { Connected = false, Error = "Not synced", Stage = "Waiting sync", LogAt = -math.huge, AttemptAt = -math.huge }
-    local function apiFailure(message)
-        message = tostring(message):sub(1, 350)
-        if apiState.Connected or message ~= apiState.Error or tick() - apiState.LogAt >= 10 then
-            warn("[JoinV4 API] " .. message)
-            apiState.LogAt = tick()
-        end
-        apiState.Connected, apiState.Error, apiState.Stage = false, message, "Failed - see [JoinV4 API]"
-        return nil
-    end
-
     local function httpReq()
-        return {
-            { "http_request", http_request },
-            { "http.request", type(http) == "table" and http.request },
-            { "request", request },
-            { "syn.request", type(syn) == "table" and syn.request },
-        }
-    end
-
-    local function sendHttp(options)
-        local errors, seen = {}, {}
-        for _, candidate in ipairs(httpReq()) do
-            local name, fn = candidate[1], candidate[2]
-            if type(fn) == "function" and not seen[fn] then
-                seen[fn] = true
-                if options.Method == "POST" then apiState.Stage = "POST via " .. name end
-                local done, ok, res = false, false, nil
-                local worker = task.spawn(function()
-                    ok, res = pcall(fn, options)
-                    done = true
-                end)
-                local deadline = tick() + 10
-                while not done and tick() < deadline do task.wait(0.1) end
-                if not done then
-                    pcall(task.cancel, worker)
-                    ok, res = false, "request timeout (10s)"
-                end
-                if ok and type(res) == "table" then
-                    local code = tonumber(res.StatusCode or res.status or res.Status)
-                    local body = res.Body or res.body
-                    if code and code >= 200 and code < 300 and type(body) == "string" then
-                        return body, name
-                    end
-                    -- A real HTTP response reached the API; do not repeat a POST via another alias.
-                    if code and code > 0 then
-                        return nil, name .. " HTTP " .. code .. " | " .. tostring(body):sub(1, 180)
-                    end
-                end
-                table.insert(errors, name .. ": " .. (ok and "invalid response/no HTTP status" or tostring(res)):sub(1, 180))
-            end
-        end
-        return nil, #errors > 0 and table.concat(errors, "; ") or "No supported request function"
+        return http_request or (http and http.request) or request or (syn and syn.request)
     end
 
     local function httpGet(url)
-        return (sendHttp({ Url = url, Method = "GET" }))
+        local r = httpReq()
+        if not r then return nil end
+        local ok, res = pcall(r, { Url = url, Method = "GET" })
+        if ok and res then
+            local body = res.Body or res.body
+            local code = tonumber(res.StatusCode or res.status or 200) or 200
+            if body and code == 200 then return body end
+        end
+        return nil
     end
 
     local function httpPost(url, body)
-        local encoded, json = pcall(function() return HttpService:JSONEncode(body) end)
-        if not encoded then return apiFailure("JSON encode: " .. tostring(json)) end
-        local response, via = sendHttp({
+        local r = httpReq()
+        if not r then return nil end
+        local ok, res = pcall(r, {
             Url     = url,
             Method  = "POST",
             Headers = { ["Content-Type"] = "application/json" },
-            Body    = json,
+            Body    = HttpService:JSONEncode(body)
         })
-        if not response then return apiFailure("POST " .. url .. " | " .. tostring(via)) end
-        local decoded, data = pcall(function() return HttpService:JSONDecode(response) end)
-        if not decoded or type(data) ~= "table" then return apiFailure("JSON decode via " .. via .. ": " .. tostring(data)) end
-        return data, via
+        if ok and res then
+            local b = res.Body or res.body
+            local code = tonumber(res.StatusCode or res.status or 200) or 200
+            if b and code == 200 then
+                local ok2, data = pcall(function() return HttpService:JSONDecode(b) end)
+                if ok2 then return data end
+            end
+        end
+        return nil
     end
 
     -- MOON CHECK
@@ -9679,22 +9641,8 @@ end)
     end
 
     local function syncToAPI()
-        apiState.Stage = "Building payload"
-        if not apiState.Connected and tick() - apiState.AttemptAt >= 15 then
-            apiState.AttemptAt = tick()
-            print("[JoinV4 API] Sync start | " .. API_BASE .. "/data | " .. USERNAME)
-        end
-        local ok, payload = pcall(function() return buildPayload(isNight() and isFullMoon()) end)
-        if not ok then return apiFailure("Payload: " .. tostring(payload)) end
-        local sent, resp, via = pcall(httpPost, API_BASE .. "/data", payload)
-        if not sent then return apiFailure("HTTP wrapper: " .. tostring(resp)) end
-        if not resp then return nil end
-        if resp.success == false or type(resp.accounts) ~= "table" then
-            return apiFailure("Invalid API response: " .. tostring(resp.error or resp.message or "accounts missing"))
-        end
-        if not apiState.Connected then print("[JoinV4 API] Connected via " .. tostring(via) .. " | " .. API_BASE .. " | " .. USERNAME) end
-        apiState.Connected, apiState.Error, apiState.Stage = true, nil, "Connected"
-        return resp
+        local hasFM = isNight() and isFullMoon()
+        return httpPost(API_BASE .. "/data", buildPayload(hasFM))
     end
 
 	local function updateCuttayGroupState(resp)
@@ -9836,7 +9784,7 @@ end)
         elseif not isHopFM and Settings["Auto Upgrade Race V2-V3"] and getgenv().RaceUpgradeStatus then
             currentStatus = tostring(getgenv().RaceUpgradeStatus)
         else
-            currentStatus = not apiState.Connected and ("API: " .. apiState.Stage) or tostring(txt or "")
+            currentStatus = tostring(txt or "")
         end
         getgenv().JoinV4RuntimeStatus = currentStatus
         paintStatus(currentStatus)
@@ -10155,10 +10103,7 @@ end)
         CompactRole.Text = roleText
         CompactRole.TextColor3 = roleColor
 
-        if not apiState.Connected then
-            GroupPill.Text = tostring(isHelper and MY_GROUP_NOTE or myDefaultGroup) .. " (pending API)"
-            GroupPill.TextColor3 = C_MUTED
-        elseif _CUTTAY_MODE then
+        if _CUTTAY_MODE then
 			GroupPill.Text = tostring(getgenv().CuttayV4Group or "Assigning...")
 			GroupPill.TextColor3 = C_ORANGE
 		elseif isHelper then
@@ -10197,7 +10142,6 @@ end)
     end
 
     -- BOOT
-    print("[JoinV4 API] HTTP-DIAG-2 | " .. API_BASE .. " | " .. USERNAME)
     task.spawn(function()
         local ok, err = pcall(createUI)
         if not ok then
@@ -10423,7 +10367,7 @@ end)
                     end
 
                     if not resp or not resp.accounts then
-                        setStatus("API disconnected - see [JoinV4 API] log")
+                        setStatus("Connecting...")
                         return
                     end
 
@@ -10526,7 +10470,7 @@ end)
                     end
 
                     if not resp or not resp.accounts then
-                        setStatus("API disconnected - see [JoinV4 API] log")
+                        setStatus("Connecting...")
                         return
                     end
 
