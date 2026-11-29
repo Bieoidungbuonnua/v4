@@ -2267,64 +2267,27 @@ end
             local _intrKey    = ""
             local _blockedAt  = 0
             local _blockedCache = {}
-            -- Live population guard for HopFM only (no separate teleport loop).
-            -- 2-7 remains the API selection range; 8+ LIVE players triggers a new FM search.
-            local FM_MAX_LIVE_PLAYERS = 7
-            local FM_CROWD_CONFIRM_SECONDS = 3
-            local crowdedSince = nil
-            local crowdLeavePending = false
 
             while task.wait(0.25) do
                 local nowTick = tick()
                 refreshPresence()
 
-                -- 1) Keep original cross-group conflict rule, plus live player limit.
-                -- This check runs each HopFM iteration, even during Full Moon/Pre-FM.
+                -- 1) Helper group khac co trong server nay khong, va minh co phai roi khong
                 local intr = findIntruders()
                 local leave, who = shouldLeave(intr)
-                local livePlayerCount = #Players:GetPlayers()
-                local isCrowded = livePlayerCount > FM_MAX_LIVE_PLAYERS
-                if isCrowded then
-                    crowdedSince = crowdedSince or nowTick
-                    if not crowdLeavePending and nowTick - crowdedSince >= FM_CROWD_CONFIRM_SECONDS then
-                        crowdLeavePending = true
-                        warn(string.format(
-                            "[JoinV4][HopFM] Server qua dong %d/%d (gioi han %d) -> tim FM khac",
-                            livePlayerCount, tonumber(Players.MaxPlayers) or 12, FM_MAX_LIVE_PLAYERS
-                        ))
-                        -- Reuse the original leave cleanup; do NOT add another hop loop.
+
+                if leave then
+                    local key = who.name .. "@" .. tostring(game.JobId)
+                    if _intrKey ~= key then
+                        _intrKey = key
+                        warn("[JoinV4][HopFM] Helper group khac " .. who.name .. " (" .. who.group .. ") vao server -> group minh roi sang FM khac")
                         writeHopFMJobIdFile("")
                         clearReservation()
                         fmJoinedCache[game.JobId] = os.time()
                         lastFmApiResult = nil
-                        lastFmApiAt = 0
                         lastHopT = ""
                     end
-                else
-                    crowdedSince = nil
-                    -- If the population drops before teleport begins, stay in the FM server.
-                    if crowdLeavePending and not isHopping and lastHopT == "" then
-                        crowdLeavePending = false
-                    end
-                end
-
-                if leave or crowdLeavePending then
-                    if leave then
-                        local key = who.name .. "@" .. tostring(game.JobId)
-                        if _intrKey ~= key then
-                            _intrKey = key
-                            warn("[JoinV4][HopFM] Helper group khac " .. who.name .. " (" .. who.group .. ") vao server -> group minh roi sang FM khac")
-                            writeHopFMJobIdFile("")
-                            clearReservation()
-                            fmJoinedCache[game.JobId] = os.time()
-                            lastFmApiResult = nil
-                            lastHopT = ""
-                        end
-                        setStatus("Group khac vao server (" .. who.name .. ") - tim FM khac")
-                    else
-                        _intrKey = ""
-                        setStatus(string.format("Server qua dong %d/%d - tim Full Moon moi...", livePlayerCount, FM_MAX_LIVE_PLAYERS))
-                    end
+                    setStatus("Group khac vao server (" .. who.name .. ") - tim FM khac")
                 else
                     _intrKey = ""
                     if fmNowActive() then
