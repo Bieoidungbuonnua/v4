@@ -9120,14 +9120,14 @@ end)
     end
 
     -- HTTP
-    local apiState = { Connected = false, Error = "Not synced", LogAt = -math.huge }
+    local apiState = { Connected = false, Error = "Not synced", Stage = "Waiting sync", LogAt = -math.huge, AttemptAt = -math.huge }
     local function apiFailure(message)
         message = tostring(message):sub(1, 350)
         if apiState.Connected or message ~= apiState.Error or tick() - apiState.LogAt >= 10 then
             warn("[JoinV4 API] " .. message)
             apiState.LogAt = tick()
         end
-        apiState.Connected, apiState.Error = false, message
+        apiState.Connected, apiState.Error, apiState.Stage = false, message, "Failed - see [JoinV4 API]"
         return nil
     end
 
@@ -9146,7 +9146,18 @@ end)
             local name, fn = candidate[1], candidate[2]
             if type(fn) == "function" and not seen[fn] then
                 seen[fn] = true
-                local ok, res = pcall(fn, options)
+                if options.Method == "POST" then apiState.Stage = "POST via " .. name end
+                local done, ok, res = false, false, nil
+                local worker = task.spawn(function()
+                    ok, res = pcall(fn, options)
+                    done = true
+                end)
+                local deadline = tick() + 10
+                while not done and tick() < deadline do task.wait(0.1) end
+                if not done then
+                    pcall(task.cancel, worker)
+                    ok, res = false, "request timeout (10s)"
+                end
                 if ok and type(res) == "table" then
                     local code = tonumber(res.StatusCode or res.status or res.Status)
                     local body = res.Body or res.body
@@ -9668,15 +9679,21 @@ end)
     end
 
     local function syncToAPI()
+        apiState.Stage = "Building payload"
+        if not apiState.Connected and tick() - apiState.AttemptAt >= 15 then
+            apiState.AttemptAt = tick()
+            print("[JoinV4 API] Sync start | " .. API_BASE .. "/data | " .. USERNAME)
+        end
         local ok, payload = pcall(function() return buildPayload(isNight() and isFullMoon()) end)
         if not ok then return apiFailure("Payload: " .. tostring(payload)) end
-        local resp, via = httpPost(API_BASE .. "/data", payload)
+        local sent, resp, via = pcall(httpPost, API_BASE .. "/data", payload)
+        if not sent then return apiFailure("HTTP wrapper: " .. tostring(resp)) end
         if not resp then return nil end
         if resp.success == false or type(resp.accounts) ~= "table" then
             return apiFailure("Invalid API response: " .. tostring(resp.error or resp.message or "accounts missing"))
         end
         if not apiState.Connected then print("[JoinV4 API] Connected via " .. tostring(via) .. " | " .. API_BASE .. " | " .. USERNAME) end
-        apiState.Connected, apiState.Error = true, nil
+        apiState.Connected, apiState.Error, apiState.Stage = true, nil, "Connected"
         return resp
     end
 
@@ -9819,7 +9836,7 @@ end)
         elseif not isHopFM and Settings["Auto Upgrade Race V2-V3"] and getgenv().RaceUpgradeStatus then
             currentStatus = tostring(getgenv().RaceUpgradeStatus)
         else
-            currentStatus = tostring(txt or "")
+            currentStatus = not apiState.Connected and ("API: " .. apiState.Stage) or tostring(txt or "")
         end
         getgenv().JoinV4RuntimeStatus = currentStatus
         paintStatus(currentStatus)
@@ -10180,6 +10197,7 @@ end)
     end
 
     -- BOOT
+    print("[JoinV4 API] HTTP-DIAG-2 | " .. API_BASE .. " | " .. USERNAME)
     task.spawn(function()
         local ok, err = pcall(createUI)
         if not ok then
