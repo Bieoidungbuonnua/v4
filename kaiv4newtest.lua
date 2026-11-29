@@ -1570,7 +1570,20 @@ end
 
     local function syncToAPI()
         local hasFM = fmNowActive()
-        return httpPost(API_BASE .. "/data", buildPayload(hasFM))
+        local payload = buildPayload(hasFM)
+        if isHopFM and #Players:GetPlayers() > 8 then
+            for name in pairs(MY_HelperSet) do
+                if name ~= USERNAME and not Players:FindFirstChild(name) then
+                    payload.fullMoon = false
+                    payload.fullmoon = false
+                    payload.nearFM = false
+                    payload.nearfm = false
+                    payload.ready = false
+                    break
+                end
+            end
+        end
+        return httpPost(API_BASE .. "/data", payload)
     end
 
     -- /v4info tra ve DAY DU account (jobid/fullmoon/placeid). /data cho helper co the thieu HopFM
@@ -2256,7 +2269,31 @@ end
                 local intr = findIntruders()
                 local leave, who = shouldLeave(intr)
 
-                if leave then
+                -- Check live population on every existing HopFM loop iteration.
+                local livePlayers = #Players:GetPlayers()
+                -- Only leave for population while a same-group helper is still missing.
+                local waitingGroupHelper = false
+                for name in pairs(MY_HelperSet) do
+                    if name ~= USERNAME and not Players:FindFirstChild(name) then
+                        waitingGroupHelper = true
+                        break
+                    end
+                end
+                local overcrowdedFM = waitingGroupHelper and livePlayers > 8
+                    and (fmNowActive() or isPreFMReady())
+                if overcrowdedFM and not leave then
+                    local key = "crowded@" .. tostring(game.JobId)
+                    if _intrKey ~= key then
+                        _intrKey = key
+                        writeHopFMJobIdFile("")
+                        clearReservation()
+                        fmJoinedCache[game.JobId] = os.time()
+                        lastFmApiResult = nil
+                        lastFmApiAt = 0
+                        lastHopT = ""
+                    end
+                    setStatus("FM server crowded (" .. livePlayers .. " players) - tim FM khac")
+                elseif leave then
                     local key = who.name .. "@" .. tostring(game.JobId)
                     if _intrKey ~= key then
                         _intrKey = key
