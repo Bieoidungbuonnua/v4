@@ -1138,16 +1138,17 @@ end
         return ok and result == true
     end
 
-    -- FIND FM SERVER (Mbasic6 API) -- ONLY FILTER/SELECT; existing hop logic unchanged
-    -- JSON: {type="fullmoon", success=true, data={
-    --   {jobid="...", type="fullmoon", player=2, placeid=..., age="4m 5s", age_s=245},
-    --   {jobid="...", type="fullmoon", player=7, placeid=...} -- no age
-    -- }}
-    -- All selections require same PlaceId and 2-7 players.
-    -- Priority 1: age < 300s; Priority 2: no age; Priority 3: older age (player-only fallback).
+    -- FIND FM SERVER (mbasic6 /fullmoon)
+    -- Uu tien age <= 300s; neu khong co, dung server 2-7 players.
+    -- Giu nguyen placeId, excluded, fmJoinedCache va uu tien it nguoi.
     local function findFMServer(excluded)
         if not FM_API_URL or FM_API_URL == "" then return nil end
 
+        local FM_MIN_PLAYERS = 2
+        local FM_MAX_PLAYERS = 7
+        local FM_MAX_AGE = 300
+
+        -- Giu nguyen danh sach HTTP request methods cua script goc.
         local resp = nil
         local httpMethods = {
             function(u) if type(syn) == "table" and type(syn.request) == "function" then return syn.request({Url=u,Method="GET"}) end end,
@@ -1165,116 +1166,95 @@ end
             end
         end
         if not resp then
-            getgenv().JoinV4FMFilterStatus = "Mbasic6 FM khong phan hoi"
+            getgenv().JoinV4FMFilterStatus = "mbasic6 FM API khong phan hoi"
             return nil
         end
         if resp.StatusCode ~= 200 then
-            getgenv().JoinV4FMFilterStatus = "Mbasic6 FM HTTP " .. tostring(resp.StatusCode)
+            getgenv().JoinV4FMFilterStatus = "mbasic6 FM API HTTP " .. tostring(resp.StatusCode)
             return nil
         end
 
         local ok2, parsed = pcall(function() return HttpService:JSONDecode(resp.Body) end)
         if not ok2 or type(parsed) ~= "table" then
-            getgenv().JoinV4FMFilterStatus = "Mbasic6 FM sai JSON"
+            getgenv().JoinV4FMFilterStatus = "mbasic6 FM API JSON khong hop le"
             return nil
         end
-        if parsed.success == false then
-            getgenv().JoinV4FMFilterStatus = "Mbasic6 FM success=false"
-            return nil
-        end
+
         local entries = parsed.data
         if type(entries) ~= "table" or #entries == 0 then
-            getgenv().JoinV4FMFilterStatus = "Mbasic6 FM data rong"
+            getgenv().JoinV4FMFilterStatus = "mbasic6 FM API data rong/sai format"
             return nil
         end
 
-        -- Parse age only for server selection; it does not affect in-server leave decisions.
-        local function ageSeconds(v)
-            local a = tonumber(v.age_s or v.Age_s)
-            if a and a >= 0 then return a end
-            local raw = v.age or v.Age
-            if type(raw) ~= "string" then return nil end
-            raw = raw:lower():gsub("^%s+", ""):gsub("%s+$", "")
-            local m, sec = raw:match("^(%d+)%s*m%s*(%d+)%s*s$")
-            if m then return tonumber(m) * 60 + tonumber(sec) end
-            local mins = raw:match("^(%d+)%s*m$")
-            if mins then return tonumber(mins) * 60 end
-            local secs = raw:match("^(%d+)%s*s$")
-            if secs then return tonumber(secs) end
+        if parsed.success == false then
+            getgenv().JoinV4FMFilterStatus = "mbasic6 FM API success=false"
             return nil
         end
 
-        local grouped = {{}, {}, {}}
-        local seen = {}
-        local curPlace = tonumber(game.PlaceId)
-        local curJob = tostring(game.JobId)
-        local now = os.time()
-        local rejected = getgenv().JoinV4RejectedHopJobs
-        local allowed = 0
+        -- API mau khong co age; khong coi age thieu la 0.
+        local function parseAge(v)
+            local age = tonumber(v.age_s)
+            if age == nil then age = tonumber(v.age) end
+            if age == nil and type(v.age) == "string" then
+                local m, sec = v.age:lower():match("^%s*(%d+)%s*m%s*(%d+)%s*s%s*$")
+                if m then
+                    age = tonumber(m) * 60 + tonumber(sec)
+                else
+                    m = v.age:lower():match("^%s*(%d+)%s*m%s*$")
+                    sec = v.age:lower():match("^%s*(%d+)%s*s%s*$")
+                    if m then age = tonumber(m) * 60
+                    elseif sec then age = tonumber(sec) end
+                end
+            end
+            if age and age >= 0 and age < math.huge then return age end
+            return nil
+        end
 
+        local fresh, fallback = {}, {}
         for _, v in ipairs(entries) do
             if type(v) == "table" then
-                local moonType = tostring(v.type or v.Type or parsed.type or ""):lower():gsub("%s+", "")
-                local jid = tostring(v.jobid or v.Jobid or v.JobId or v.jobId or "")
-                    :gsub("^%s+", ""):gsub("%s+$", "")
-                local place = tonumber(v.placeid or v.PlaceID or v.placeId or v.place_id)
-                local playerRaw = v.player or v.Player or v.players or v.Players
-                if type(playerRaw) == "string" then
-                    playerRaw = playerRaw:match("^%s*(%d+)%s*/") or playerRaw
-                end
-                local players = tonumber(playerRaw)
-
+                local jid = tostring(v.jobid or ""):gsub("^%s+", ""):gsub("%s+$", "")
+                local placeId = tonumber(v.placeid)
+                local players = tonumber(v.player)
+                local moonType = tostring(v.type or parsed.type or ""):lower()
                 if (moonType == "fullmoon" or moonType == "fulllmoon")
-                    and place == curPlace
-                    and players and players % 1 == 0 and players >= 2 and players <= 7
-                    and jid ~= "" and jid ~= curJob
+                    and placeId == tonumber(game.PlaceId)
+                    and players and players % 1 == 0
+                    and players >= FM_MIN_PLAYERS and players <= FM_MAX_PLAYERS
+                    and jid ~= "" and jid ~= tostring(game.JobId)
                     and not (excluded and excluded[jid])
-                    and not (fmJoinedCache[jid] and now - fmJoinedCache[jid] < FM_CACHE_EXPIRE)
-                    and not (type(rejected) == "table" and tonumber(rejected[jid])
-                        and now - tonumber(rejected[jid]) < 1800) then
-
-                    allowed = allowed + 1
-                    local age = ageSeconds(v)
-                    local tier = (age ~= nil and age < 300) and 1
-                        or (age == nil and 2 or 3)
-                    local candidate = {jobId = jid, players = players, ageS = age, tier = tier}
-                    local old = seen[jid]
-                    if not old or tier < old.tier
-                        or (tier == old.tier and players < old.players)
-                        or (tier == old.tier and players == old.players
-                            and age ~= nil and (old.ageS == nil or age < old.ageS)) then
-                        seen[jid] = candidate
+                    and not (fmJoinedCache[jid] and (os.time() - fmJoinedCache[jid]) < FM_CACHE_EXPIRE) then
+                    local age = parseAge(v)
+                    local candidate = {jobId = jid, players = players, age = age or math.huge}
+                    table.insert(fallback, candidate)
+                    if age and age <= FM_MAX_AGE then
+                        table.insert(fresh, candidate)
                     end
                 end
             end
         end
 
-        for _, c in pairs(seen) do
-            table.insert(grouped[c.tier], c)
+        local candidates = #fresh > 0 and fresh or fallback
+        if #candidates == 0 then
+            getgenv().JoinV4FMFilterStatus = string.format(
+                "mbasic6 FM: %d data, 0 hop (2-7p)", #entries
+            )
+            return nil
         end
-        for tier = 1, 3 do
-            local group = grouped[tier]
-            if #group > 0 then
-                table.sort(group, function(a, b)
-                    if a.players ~= b.players then return a.players < b.players end
-                    if a.ageS ~= nil and b.ageS ~= nil and a.ageS ~= b.ageS then
-                        return a.ageS < b.ageS
-                    end
-                    return a.jobId < b.jobId
-                end)
-                local best = group[1]
-                getgenv().JoinV4FMFilterStatus = string.format(
-                    "Mbasic6 FM: nhom %d, %d hop le, %dp, age=%s",
-                    tier, allowed, best.players,
-                    best.ageS and (tostring(best.ageS) .. "s") or "N/A"
-                )
-                return best.jobId
+
+        -- Giu thu tu uu tien it nguoi; neu bang nhau, uu tien age nho hon.
+        table.sort(candidates, function(a, b)
+            if a.players == b.players then
+                if a.age == b.age then return a.jobId < b.jobId end
+                return a.age < b.age
             end
-        end
+            return a.players < b.players
+        end)
         getgenv().JoinV4FMFilterStatus = string.format(
-            "Mbasic6 FM: %d data, khong co job hop le (2-7p, cung PlaceId)", #entries
+            "mbasic6 FM OK: %d/%d hop duoc (2-7p, %s)",
+            #candidates, #entries, #fresh > 0 and "age<=300s" or "fallback player"
         )
-        return nil
+        return candidates[1].jobId
     end
 
     -- FIND NEAR MOON SERVER (API khong co timetonight, chi loc player + placeId)
