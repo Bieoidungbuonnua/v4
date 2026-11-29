@@ -1,5 +1,6 @@
 --[[
     Skider Hub V4 - Rebuilt with Fluent UI
+    Combat performance revision: 3TN-20261010 (3tn attack + network-owned midpoint bring)
     Original: kaiv4.lua
     Integrated modules: 3tn.lua (Tween speed = 150, BringMob, FastAttack)
     Bug fixes & Missing definitions: ngu.md
@@ -33,14 +34,27 @@ do
     local normalizedMode = tostring(getgenv().Mode):gsub("^%s+", ""):gsub("%s+$", ""):gsub(",+$", "")
     if normalizedMode:lower() == "oneclickv4" then
         getgenv().Mode = "OneClickV4"
+    elseif normalizedMode:lower() == "cuttayv4" then
+        getgenv().Mode = "CuttayV4"
     elseif normalizedMode:lower() == "main" then
         getgenv().Mode = "Main"
     end
 end
 
--- OneClickV4 starts only after player data is ready, matching its loader contract.
-if getgenv().Mode == "OneClickV4" and not localPlayer:FindFirstChild("DataLoaded") then
-    localPlayer:WaitForChild("DataLoaded")
+-- Group modes start only after player data is ready, matching their loader contract.
+if (getgenv().Mode == "OneClickV4" or getgenv().Mode == "CuttayV4")
+    and not localPlayer:FindFirstChild("DataLoaded") then
+    print("[SkiderV4] Waiting for player data | Mode=" .. tostring(getgenv().Mode))
+    local dataDeadline = tick() + 30
+    repeat
+        task.wait(0.25)
+    until localPlayer:FindFirstChild("DataLoaded")
+        or (localPlayer:FindFirstChild("Data") and localPlayer.Data:FindFirstChild("Race"))
+        or tick() >= dataDeadline
+    if not localPlayer:FindFirstChild("DataLoaded")
+        and not (localPlayer:FindFirstChild("Data") and localPlayer.Data:FindFirstChild("Race")) then
+        warn("[SkiderV4] Player data timeout after 30s; continuing with guarded workers")
+    end
 end
 
 -- Shared JoinV4 configuration (kept compatible with the original BNN bundle)
@@ -51,6 +65,9 @@ local _DEFAULT_JOINV4_CFG = {
     },
     ["Note"] = {"trietautov4"},
     ["LimitMainPerGroup"] = 10,
+    ["LockRace"] = false,
+    ["Roll Race Helper"] = false,
+    ["LockFragment"] = "0",
 }
 
 -- Backward-compatible alias for early OneClickV4 config drafts.
@@ -108,8 +125,8 @@ local function autoJoinTeam()
             end
         end
     end)
-    if getgenv().Mode == "OneClickV4" then
-        targetTeam = "Marines"
+    if getgenv().Mode == "OneClickV4" or getgenv().Mode == "CuttayV4" then
+        targetTeam = getgenv().ChooseTeam == "Pirates" and "Pirates" or "Marines"
     end
     if targetTeam == "Marine" then targetTeam = "Marines" end
     if targetTeam == "Pirate" then targetTeam = "Pirates" end
@@ -164,9 +181,12 @@ autoJoinTeam()
 --------------------------------------------------------------------------------
 -- HideUI: khi OneClickV4 + JoinV4Config["HideUI"] = true
 -- → bỏ qua load Fluent nặng, dùng stub nhẹ, vẫn chạy automation đầy đủ
-local _HIDE_UI = getgenv().Mode == "OneClickV4"
+local _CUTTAY_MODE = getgenv().Mode == "CuttayV4"
+local _HIDE_UI = _CUTTAY_MODE or (
+    getgenv().Mode == "OneClickV4"
     and type(getgenv().JoinV4Config) == "table"
     and getgenv().JoinV4Config["HideUI"] == true
+)
 
 local Fluent, InterfaceManager, Window, Tabs, uiLibrary
 
@@ -250,7 +270,17 @@ local toggleScreenGui = Instance.new("ScreenGui")
 toggleScreenGui.Name = "SkiderV4ToggleGUI"
 toggleScreenGui.ResetOnSpawn = false
 toggleScreenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
-toggleScreenGui.Parent = (gethui and gethui()) or cloneref(game:GetService("CoreGui"))
+toggleScreenGui.Parent = (function()
+    if type(gethui) == "function" then
+        local ok, parent = pcall(gethui)
+        if ok and parent then return parent end
+    end
+    if type(cloneref) == "function" then
+        local ok, parent = pcall(cloneref, game:GetService("CoreGui"))
+        if ok and parent then return parent end
+    end
+    return localPlayer:WaitForChild("PlayerGui")
+end)()
 
 local toggleBtn = Instance.new("ImageButton", toggleScreenGui)
 toggleBtn.Name = "ToggleUIBtn"
@@ -419,8 +449,7 @@ local ONECLICK_V4_SETTINGS = {
     ["Auto Finish Train Quest"] = true,
     ["Stack Train With Trial Race"] = true,
     ["Multi Trial"] = true,
-    ["Select Team"] = "Marines",
-    ["No Frog"] = true,
+    ["Select Team"] = getgenv().ChooseTeam == "Pirates" and "Pirates" or "Marines",
 }
 
 local function ApplyOneClickV4Settings()
@@ -433,8 +462,31 @@ local function ApplyOneClickV4Settings()
     end
 end
 
-if getgenv().Mode == "OneClickV4" then
+local function ApplyCuttayV4Settings()
     ApplyOneClickV4Settings()
+    local cfg = getgenv().JoinV4Config or {}
+    Settings["Hop After Trial"] = cfg["Hop After Trial"] == true
+    Settings["LockRace"] = cfg["LockRace"]
+    Settings["LockFragment"] = cfg["LockFragment"] or "farmkhithieu"
+    Settings["Roll Race Helper"] = cfg["Roll Race Helper"] == true
+    Settings["Bring Mob"] = true
+    Settings["Auto Upgrade Race V2-V3"] = false
+    Settings["Auto Get Cyborg"] = false
+    Settings["Auto Get Fully Cyborg"] = false
+    Settings["Auto Get Ghoul"] = false
+    Settings["Auto Pull Lever"] = false
+    Settings["Auto Pull Lever V4"] = false
+    -- CuttayV4 has its own Mirage/Full-Moon routing. Do not let the legacy
+    -- AutoTrial branch random-hop every frame before it can enter the Temple.
+    Settings["Hop Server [Trial Or Pull Lever]"] = false
+end
+
+if getgenv().Mode == "OneClickV4" or getgenv().Mode == "CuttayV4" then
+    if getgenv().Mode == "CuttayV4" then
+        ApplyCuttayV4Settings()
+    else
+        ApplyOneClickV4Settings()
+    end
 
     local helperNames, helperSelection, seenHelpers = {}, {}, {}
     for _, group in ipairs(getgenv().JoinV4Config["Helper"] or {}) do
@@ -453,6 +505,29 @@ if getgenv().Mode == "OneClickV4" then
     Settings["Select Players Multi"] = helperSelection
     getgenv().HelperList = helperNames
 end
+
+-- Hidden mandatory No Fog runtime. This is deliberately not part of the
+-- exported/saved config and cannot be turned off by a stale user setting.
+getgenv().CuttayHiddenRuntimeSettings = getgenv().CuttayHiddenRuntimeSettings or {}
+getgenv().CuttayHiddenRuntimeSettings["No Frog"] = true
+Settings["No Frog"] = nil
+pcall(function()
+    Lighting.FogEnd = 100000
+    for _, child in ipairs(Lighting:GetDescendants()) do
+        if child:IsA("Atmosphere") then child:Destroy() end
+    end
+end)
+if getgenv().CuttayNoFogConnection then
+    pcall(function() getgenv().CuttayNoFogConnection:Disconnect() end)
+end
+getgenv().CuttayNoFogConnection = Lighting.DescendantAdded:Connect(function(child)
+    if child:IsA("Atmosphere") then
+        task.defer(function()
+            if child and child.Parent then child:Destroy() end
+        end)
+    end
+    Lighting.FogEnd = 100000
+end)
 
 if Settings["Auto Click"] == nil then
     Settings["Auto Click"] = true
@@ -618,7 +693,11 @@ getgenv().PlayerKillTrial = {}
 getgenv().BlackListPlayerTrial = {}
 getgenv().DelayHop = false
 getgenv().AimPos = nil
-getgenv().CheckPlaceId2 = getgenv().CheckPlaceId2 or 4442272183
+-- Blox Fruits currently has both legacy and migrated place ids.  Keep the
+-- same ids used by bnn.lua so race-upgrade travel also works on migrated maps.
+getgenv().CheckPlaceId = game.PlaceId == 100117331123089 and 100117331123089 or 7449423635
+getgenv().CheckPlaceId2 = game.PlaceId == 4442272183 and 4442272183 or 79091703265657
+getgenv().CheckPlaceId3 = game.PlaceId == 2753915549 and 2753915549 or 85211729168715
 
 local items16, items17 = {}, {}
 local items18 = { "Last Resort", "Agility", "Water Body", "Heavenly Blood", "Energy Core", "Heightened Senses" }
@@ -630,60 +709,338 @@ local items18 = { "Last Resort", "Agility", "Water Body", "Heavenly Blood", "Ene
 -- [TWEEN MODULE] Speed locked at 150 according to requirements
 local TweenManager = {}
 local CurrentTween = nil
+if getgenv().SkiderTweenManager then
+    pcall(function() getgenv().SkiderTweenManager.CancelCurrent() end)
+end
+getgenv().SkiderTweenManager = TweenManager
+if getgenv().CuttayCurrentChestTween then
+    pcall(function() getgenv().CuttayCurrentChestTween:Cancel() end)
+end
+getgenv().CuttayCurrentChestTween = nil
 local TWEEN_SPEED = 150 -- TOÀN BỘ TWEEN ĐỀU Ở 150
 
-function TweenManager.CancelCurrent()
+function TweenManager.ReleaseCharacterLock()
+    local humanoid = TweenManager.lockHumanoid
+    if humanoid and humanoid.Parent then humanoid.AutoRotate = TweenManager.lockAutoRotate end
+    local lift = TweenManager.lockLift
+    if lift and lift.Parent then lift:Destroy() end
+    TweenManager.lockHumanoid = nil
+    TweenManager.lockLift = nil
+end
+
+function TweenManager.LockCharacter(character, root)
+    local humanoid = character:FindFirstChildOfClass("Humanoid")
+    if not humanoid or humanoid.Health <= 0 or root.Anchored then return false end
+    if TweenManager.lockHumanoid ~= humanoid then
+        TweenManager.ReleaseCharacterLock()
+        TweenManager.lockHumanoid = humanoid
+        TweenManager.lockAutoRotate = humanoid.AutoRotate
+        local oldForce = root:FindFirstChild("FloatForce")
+        if oldForce then oldForce:Destroy() end
+    end
+    humanoid.AutoRotate = false
+    local holder = character:FindFirstChild("Head") or root
+    local lift = holder:FindFirstChild("eltrul")
+    if not lift then
+        lift = Instance.new("BodyVelocity")
+        lift.Name = "eltrul"
+        lift.MaxForce = Vector3.new(0, math.huge, 0)
+        lift.Velocity = Vector3.zero
+        lift.P = 10000
+        lift.Parent = holder
+    end
+    TweenManager.lockLift = lift
+    return true
+end
+
+function TweenManager.ApplyNoclip(character)
+    if TweenManager.collisionCharacter ~= character then
+        if TweenManager.noclipAdded then TweenManager.noclipAdded:Disconnect() end
+        TweenManager.noclipAdded = character.DescendantAdded:Connect(function(part)
+            if getgenv().CuttayTweenNoclipActive and part:IsA("BasePart") then
+                part.CanCollide = false
+                table.insert(TweenManager.collisionParts, part)
+            end
+        end)
+    end
+    if TweenManager.collisionCharacter ~= character
+        or tick() - (TweenManager.collisionScanAt or 0) >= 0.25 then
+        TweenManager.collisionCharacter = character
+        TweenManager.collisionScanAt = tick()
+        TweenManager.collisionParts = {}
+        for _, part in ipairs(character:GetDescendants()) do
+            if part:IsA("BasePart") then table.insert(TweenManager.collisionParts, part) end
+        end
+    end
+    for _, part in ipairs(TweenManager.collisionParts) do
+        if part.Parent and part.CanCollide then part.CanCollide = false end
+    end
+end
+
+function TweenManager.CancelTweenOnly()
     if CurrentTween then
         pcall(function() CurrentTween:Cancel() end)
         CurrentTween = nil
     end
+    TweenManager.currentPart = nil
+    TweenManager.currentGoal = nil
 end
 
-function ToTarget(targetCFrame, skipTween)
+function TweenManager.CancelChestTweenOnly()
+    if getgenv().CuttayCurrentChestTween then
+        pcall(function() getgenv().CuttayCurrentChestTween:Cancel() end)
+        getgenv().CuttayCurrentChestTween = nil
+    end
+end
+
+function TweenManager.IsChestTweenPlaying()
+    return getgenv().CuttayCurrentChestTween
+        and getgenv().CuttayCurrentChestTween.PlaybackState == Enum.PlaybackState.Playing
+end
+
+function TweenManager.ReleaseChestWhenIdle()
+    local ownedTween = getgenv().CuttayCurrentChestTween
+    if not ownedTween then return end
+    task.delay(0.3, function()
+        if getgenv().CuttayCurrentChestTween == ownedTween
+            and not TweenManager.IsChestTweenPlaying()
+        then
+            TweenManager.CancelChestTweenOnly()
+            if not CurrentTween or CurrentTween.PlaybackState ~= Enum.PlaybackState.Playing then
+                TweenManager.CancelCurrent()
+            end
+        end
+    end)
+end
+
+-- Dedicated chest travel. This deliberately never uses the short-distance
+-- CFrame branch in ToTarget: even a chest under 15 studs is crossed by a real
+-- TweenService tween, preventing the old autocy-style bypass teleport.
+function TweenManager.TweenChest(targetCFrame)
+    TweenManager.followTarget = nil
+    local character = localPlayer.Character
+    local root = character and character:FindFirstChild("HumanoidRootPart")
+    if not root then return nil end
+
+    local targetPosition = typeof(targetCFrame) == "CFrame"
+        and targetCFrame.Position or targetCFrame
+    local target = typeof(targetCFrame) == "CFrame"
+        and targetCFrame or CFrame.new(targetPosition)
+    if typeof(targetPosition) ~= "Vector3" then return nil end
+
+    -- Chest owns movement while collecting. Cancel an old route without
+    -- dropping the noclip/hover lock between two consecutive chests.
+    if CurrentTween then
+        pcall(function() CurrentTween:Cancel() end)
+        CurrentTween = nil
+    end
+    if getgenv().CuttayCurrentChestTween then
+        pcall(function() getgenv().CuttayCurrentChestTween:Cancel() end)
+        getgenv().CuttayCurrentChestTween = nil
+    end
+
+    getgenv().CuttayTweenNoclipActive = true
+    if not TweenManager.LockCharacter(character, root) then
+        TweenManager.CancelCurrent()
+        return nil
+    end
+    TweenManager.ApplyNoclip(character)
+
+    root.AssemblyLinearVelocity = Vector3.zero
+    root.AssemblyAngularVelocity = Vector3.zero
+    local duration = math.max((root.Position - targetPosition).Magnitude / TWEEN_SPEED, 0.03)
+    getgenv().CuttayCurrentChestTween = TweenService:Create(
+        root,
+        TweenInfo.new(duration, Enum.EasingStyle.Linear),
+        {CFrame = target}
+    )
+    getgenv().CuttayCurrentChestTween:Play()
+    return getgenv().CuttayCurrentChestTween
+end
+
+function TweenManager.CancelCurrent()
+    TweenManager.followTarget = nil
+    TweenManager.CancelTweenOnly()
+    TweenManager.CancelChestTweenOnly()
+    getgenv().CuttayTweenNoclipActive = false
+    TweenManager.ReleaseCharacterLock()
+    if TweenManager.noclipAdded then TweenManager.noclipAdded:Disconnect(); TweenManager.noclipAdded = nil end
+    TweenManager.collisionCharacter = nil
+    local character = localPlayer.Character
+    if not character then return end
+    for _, object in ipairs(character:GetDescendants()) do
+        if object:IsA("BodyVelocity") and (object.Name == "eltrul" or object.Name == "FloatForce") then
+            pcall(function() object:Destroy() end)
+        end
+    end
+    local humanoid = character:FindFirstChildOfClass("Humanoid")
+    if humanoid then humanoid.PlatformStand = false end
+end
+
+function TweenManager.LowHealthGoal(goal)
+    local character = localPlayer.Character
+    local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+    if TweenManager.lowHealthCharacter ~= character then
+        TweenManager.lowHealthCharacter, TweenManager.lowHealthRetreat = character, false
+    end
+    if humanoid and humanoid.MaxHealth > 0 then
+        local health = humanoid.Health / humanoid.MaxHealth
+        if health < 0.3 then TweenManager.lowHealthRetreat = true
+        elseif health >= 0.65 then TweenManager.lowHealthRetreat = false end
+    end
+    if TweenManager.lowHealthRetreat then return goal + Vector3.new(0, 500, 0), true end
+    return goal, false
+end
+
+function TweenManager.FollowMob(target, offset, worldSpace)
+    local root = target and target:FindFirstChild("HumanoidRootPart")
+    local humanoid = target and target:FindFirstChildOfClass("Humanoid")
+    if not root or not humanoid or humanoid.Health <= 0 then return end
+    offset = offset or CFrame.new(7, 20, 0)
+    local goal = worldSpace and CFrame.new(root.Position + offset.Position) or root.CFrame * offset
+    if target.Parent ~= Workspace:FindFirstChild("Enemies") then
+        return ToTarget(goal)
+    end
+    TweenManager.followTarget = target
+    TweenManager.followOffset = offset
+    TweenManager.followWorldSpace = worldSpace
+    TweenManager.followCharacter = localPlayer.Character
+    TweenManager.followTouched = tick()
+    return ToTarget(goal, false, false, false, true)
+end
+
+function ToTarget(targetCFrame, skipTween, forceTween, preserveCollision, followUpdate)
+    if not followUpdate then TweenManager.followTarget = nil end
     local char = localPlayer.Character
     if not char then return end
     local hrp = char:FindFirstChild("HumanoidRootPart")
     if not hrp then return end
 
-    local head = char:FindFirstChild("Head") or hrp
-    if not head:FindFirstChild("eltrul") then
-        local bv = Instance.new("BodyVelocity")
-        bv.Name = "eltrul"
-        bv.MaxForce = Vector3.new(0, math.huge, 0)
-        bv.Velocity = Vector3.zero
-        bv.Parent = head
+    -- A chest route has exclusive ownership of the root until it finishes.
+    -- Ordinary farm/navigation calls must not cancel it and cause a snap.
+    if TweenManager.IsChestTweenPlaying() then
+        return getgenv().CuttayCurrentChestTween
     end
 
-    for _, part in ipairs(char:GetDescendants()) do
-        if part:IsA("BasePart") then
-            part.CanCollide = false
+    local head = char:FindFirstChild("Head") or hrp
+    if preserveCollision then
+        getgenv().CuttayTweenNoclipActive = false
+        TweenManager.ReleaseCharacterLock()
+        -- Chest collection must not leave the character in the noclip/hover
+        -- state used by combat travel; that state causes visible rubber-banding.
+        local lift = head:FindFirstChild("eltrul")
+        if lift then lift:Destroy() end
+    else
+        -- bnn.lua keeps noclip alive every frame while travelling. Setting
+        -- CanCollide once is not enough because Roblox can restore collision
+        -- while the root is crossing a wall, which causes rubber-banding.
+        getgenv().CuttayTweenNoclipActive = true
+        if not TweenManager.LockCharacter(char, hrp) then
+            TweenManager.CancelCurrent()
+            return nil
         end
+
+        TweenManager.ApplyNoclip(char)
     end
 
     local targetPos = typeof(targetCFrame) == "CFrame" and targetCFrame.Position or targetCFrame
     local targetCF = typeof(targetCFrame) == "CFrame" and targetCFrame or CFrame.new(targetPos)
+    if followUpdate then
+        targetCF = TweenManager.LowHealthGoal(targetCF)
+        targetPos = targetCF.Position
+    end
     local dist = (hrp.Position - targetPos).Magnitude
 
-    if skipTween or dist <= 15 then
-        TweenManager.CancelCurrent()
+    if skipTween or (dist <= (followUpdate and 2.5 or 15) and not forceTween) then
+        TweenManager.CancelTweenOnly()
         hrp.CFrame = targetCF
+        hrp.AssemblyLinearVelocity = Vector3.zero
+        hrp.AssemblyAngularVelocity = Vector3.zero
         return
     end
 
-    TweenManager.CancelCurrent()
+    -- BNN reuses an active tween instead of cancelling it on every farm tick.
+    if CurrentTween and CurrentTween.PlaybackState == Enum.PlaybackState.Playing
+        and TweenManager.currentPart == hrp and TweenManager.currentGoal then
+        local shift = (TweenManager.currentGoal.Position - targetPos).Magnitude
+        if shift <= 6
+            or (shift < 35 and tick() - (TweenManager.lastRetarget or 0) < 0.1) then
+            return CurrentTween
+        end
+    end
+
+    -- Retarget only the tween. Keep the character lock alive so switching
+    -- directly from one chest to the next does not produce a camera jerk.
+    TweenManager.CancelTweenOnly()
+    -- Match backup/BNN: clear momentum only at a route change, never every physics frame.
+    hrp.AssemblyLinearVelocity = Vector3.zero
+    hrp.AssemblyAngularVelocity = Vector3.zero
     local tweenDuration = dist / TWEEN_SPEED
     local tweenInfo = TweenInfo.new(tweenDuration, Enum.EasingStyle.Linear)
     CurrentTween = TweenService:Create(hrp, tweenInfo, { CFrame = targetCF })
+    TweenManager.currentPart = hrp
+    TweenManager.currentGoal = targetCF
+    TweenManager.lastRetarget = tick()
     CurrentTween:Play()
     return CurrentTween
 end
 
--- [COMBAT, FAST ATTACK & BRING MOB] Ported from bnn.lua
+-- Continuous internal noclip, matching the worker used by bnn.lua. Keep one
+-- Follow uses live target CFrames while a farm call briefly waits on a remote.
+do
+local generation = (getgenv().SkiderTargetFollowGeneration or 0) + 1
+getgenv().SkiderTargetFollowGeneration = generation
+task.spawn(function()
+    while task.wait(0.1) do
+        if getgenv().SkiderTargetFollowGeneration ~= generation then break end
+        local target = TweenManager.followTarget
+        if target then
+            local character = localPlayer.Character
+            local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+            local targetHumanoid = target:FindFirstChildOfClass("Humanoid")
+            local root = target:FindFirstChild("HumanoidRootPart")
+            if character ~= TweenManager.followCharacter or not humanoid or humanoid.Health <= 0
+                or not root or not targetHumanoid or targetHumanoid.Health <= 0
+                or target.Parent ~= Workspace:FindFirstChild("Enemies")
+                or tick() - TweenManager.followTouched > 2 then
+                TweenManager.followTarget = nil
+                TweenManager.CancelCurrent()
+            elseif not TweenManager.IsChestTweenPlaying() then
+                local goal = TweenManager.followWorldSpace
+                    and CFrame.new(root.Position + TweenManager.followOffset.Position)
+                    or root.CFrame * TweenManager.followOffset
+                local ok = pcall(ToTarget, goal, false, false, false, true)
+                if not ok then TweenManager.followTarget = nil end
+            end
+        end
+    end
+end)
+end
+
+-- connection across re-executes and enable it only while TweenManager travels.
+if getgenv().CuttayTweenNoclipConnection then
+    pcall(function() getgenv().CuttayTweenNoclipConnection:Disconnect() end)
+end
+getgenv().CuttayTweenNoclipActive = false
+getgenv().CuttayTweenNoclipConnection = RunService.Stepped:Connect(function()
+    if not getgenv().CuttayTweenNoclipActive then return end
+    local character = localPlayer.Character
+    local root = character and character:FindFirstChild("HumanoidRootPart")
+    if not root or not TweenManager.LockCharacter(character, root) then
+        TweenManager.CancelCurrent()
+        return
+    end
+    TweenManager.ApplyNoclip(character)
+end)
+
+-- Shared farm helpers; fast attack and bringmob below use 3tn.lua.
 if Settings["Bring Mob"] == nil then Settings["Bring Mob"] = true end
-if Settings["Bring Mob Count"] == nil then Settings["Bring Mob Count"] = 2 end
+if Settings["Bring Mob Count"] == nil then Settings["Bring Mob Count"] = 6 end
 if Settings["Attack No Animation "] == nil then Settings["Attack No Animation "] = true end
 
 function equipWeapon(weapon_type)
+    if getgenv().GhoulV3NoAutoClick then return end
+    if _G.SHOULDSPAMSKILLS and getgenv().SeaBeastCombatTarget then return end
     if not weapon_type then
         weapon_type = Settings["Select Weapon"] or "Melee"
     end
@@ -722,7 +1079,7 @@ end
 local _bnnLastSpawnRefresh, _bnnLastNilScan = 0, 0
 local function BnnRefreshMobSpawns()
     -- Throttle: quét spawn mỗi frame gây lag nặng (getnilinstances rất đắt)
-    if #TableMobSpawn > 0 and tick() - _bnnLastSpawnRefresh < 5 then return end
+    if tick() - _bnnLastSpawnRefresh < 5 then return end
     _bnnLastSpawnRefresh = tick()
     local origin = Workspace:FindFirstChild("_WorldOrigin")
     local enemySpawns = origin and origin:FindFirstChild("EnemySpawns")
@@ -793,14 +1150,11 @@ end
 
 function isnetworkowner2(part)
     if not part then return false end
-    local characters = Workspace:FindFirstChild("Characters")
-    for _, character in ipairs(characters and characters:GetChildren() or {}) do
-        local root = character:FindFirstChild("HumanoidRootPart")
-        if character.Name ~= localPlayer.Name and root and (root.Position - part.Position).Magnitude <= 300 then
-            return false
-        end
+    if isnetworkowner then
+        local ok, owned = pcall(isnetworkowner, part)
+        return ok and owned
     end
-    return true
+    return part.ReceiveAge == 0
 end
 
 function DeleteIgnoredMob()
@@ -811,145 +1165,114 @@ function DeleteIgnoredMob()
     end
 end
 
-local bnnBringTarget, bnnBringAnchor
+-- 3tn CombatController.Grab: network-owned mobs gathered at their midpoint.
+do
+local lastBring = 0
 function BringMob(target)
     if not Settings["Bring Mob"] or getgenv().NoBringMob or not IsMobAlive(target) then return end
-    -- Rate limit: không bring liên tục mỗi frame
-    local bringDelay = getgenv().GhoulTrialBring and 1.25 or 0.35
-    if tick() - (getgenv().LastBringTick or 0) < bringDelay then return end
-    getgenv().LastBringTick = tick()
+    local now = tick()
+    if now - lastBring < (getgenv().GhoulTrialBring and 1.25 or 0.15) then return end
     local character = localPlayer.Character
     local playerRoot = character and character:FindFirstChild("HumanoidRootPart")
     local targetRoot = target:FindFirstChild("HumanoidRootPart")
-    if not playerRoot or not targetRoot then return end
-
-    if bnnBringTarget ~= target then
-        bnnBringTarget = target
-        local spawnPart = DetectPartMobBring(target.Name, target, true)
-        if not spawnPart then bnnBringTarget = nil return end
-        bnnBringAnchor = spawnPart.CFrame
-        local race = localPlayer:FindFirstChild("Data") and localPlayer.Data:FindFirstChild("Race")
-        local transformed = character:FindFirstChild("RaceTransformed")
-        if race and race.Value == "Cyborg" and transformed and transformed.Value then
-            bnnBringAnchor = getcenter(target.Name) or bnnBringAnchor
-        end
-        DeleteIgnoredMob()
-    end
-
-    if getgenv().DaBringMob then
-        task.delay(0.1, function() getgenv().DaBringMob = false end)
-        return
-    end
-
-    local selected = {}
-    if not target:FindFirstChild("Ignored") then table.insert(selected, target) end
-    local requestedCount = math.clamp(tonumber(Settings["Bring Mob Count"]) or 2, 1, 5)
-    local radius, maximum = requestedCount > 2 and 350 or 200, requestedCount
-    if getgenv().GhoulTrialBring then
-        radius, maximum = 100, 2
-    end
-    local race = localPlayer:FindFirstChild("Data") and localPlayer.Data:FindFirstChild("Race")
-    local transformed = character:FindFirstChild("RaceTransformed")
-    if race and race.Value == "Cyborg" and transformed and transformed.Value then radius, maximum = 300, 6 end
-
+    if not playerRoot or not targetRoot or (playerRoot.Position - targetRoot.Position).Magnitude > 150 then return end
+    lastBring = now
+    if sethiddenproperty then pcall(sethiddenproperty, localPlayer, "SimulationRadius", math.huge) end
+    local radius = getgenv().GhoulTrialBring and 100 or (DetectCurrentSea() == 1 and 250 or 350)
+    local maximum = getgenv().GhoulTrialBring and 2 or math.clamp(tonumber(Settings["Bring Mob Count"]) or 6, 2, 6)
+    local mobs, midpoint = {}, Vector3.zero
     local enemies = Workspace:FindFirstChild("Enemies")
-    for _, mob in ipairs(enemies and enemies:GetChildren() or {}) do
+    local candidates = enemies and enemies:GetChildren() or {}
+    table.sort(candidates, function(a, b) return a == target and b ~= target end)
+    for _, mob in ipairs(candidates) do
         local root = mob:FindFirstChild("HumanoidRootPart")
-        if mob ~= target and mob.Name == target.Name and not mob:FindFirstChild("Ignored")
-            and IsMobAlive(mob) and isnetworkowner2(root)
-            and (root.Position - bnnBringAnchor.Position).Magnitude <= radius and #selected < maximum
-        then
-            table.insert(selected, mob)
+        if mob.Name == target.Name and IsMobAlive(mob) and not mob:GetAttribute("IgnoreGrab")
+            and (mob:GetAttribute("FailureCount") or 0) <= 7 and isnetworkowner2(mob.PrimaryPart or root)
+            and (root.Position - targetRoot.Position).Magnitude <= radius and #mobs < maximum then
+            mob:SetAttribute("OldPosition", mob:GetAttribute("OldPosition") or root.Position)
+            table.insert(mobs, mob)
+            midpoint = midpoint + root.Position
         end
     end
-
-    if not bnnBringAnchor or (playerRoot.Position - targetRoot.Position).Magnitude > 50
-        or not isnetworkowner2(playerRoot) or #selected < 2 then return end
-
-    for _, mob in ipairs(selected) do
-        local broughtMob = mob
-        local root = broughtMob:FindFirstChild("HumanoidRootPart")
-        local humanoid = broughtMob:FindFirstChildOfClass("Humanoid")
-        if root and humanoid then
-            SizePart(broughtMob)
-            if not isnetworkowner2(root) then
-                root.CFrame = broughtMob.WorldPivot
-                if not broughtMob:FindFirstChild("Ignored") then Instance.new("IntValue", broughtMob).Name = "Ignored" end
-                task.wait(0.3)
-            else
-                root.CFrame = bnnBringAnchor * CFrame.new(0, math.random(0, 2), math.random(0, 2))
-                task.spawn(function()
-                    local oldHealth = humanoid.Health
-                    task.wait(2.2)
-                    if broughtMob.Parent and humanoid.Health == oldHealth and not broughtMob:FindFirstChild("Ignored") then
-                        root.CFrame = broughtMob.WorldPivot
-                        Instance.new("IntValue", broughtMob).Name = "Ignored"
-                        task.wait(0.3)
-                    end
-                end)
-            end
-            getgenv().DaBringMob = true
+    if #mobs == 0 then return end
+    local center = CFrame.new(midpoint / #mobs)
+    for _, mob in ipairs(mobs) do
+        local root = mob:FindFirstChild("HumanoidRootPart")
+        local velocity = root:FindFirstChild("FarmingVelocity")
+        if not velocity then
+            velocity = Instance.new("BodyVelocity")
+            velocity.Name = "FarmingVelocity"
+            velocity.MaxForce = Vector3.new(4000, 4000, 4000)
+            velocity.Parent = root
         end
+        velocity.Velocity = Vector3.zero
+        local position = root:FindFirstChild("FarmingPosition")
+        if not position then
+            position = Instance.new("BodyPosition")
+            position.Name = "FarmingPosition"
+            position.MaxForce = Vector3.new(4000, 4000, 4000)
+            position.P, position.D = 4.12, 1000
+            position.Parent = root
+        end
+        position.Position = center.Position
+        mob:SetAttribute("IsGrabbed", true)
+        root.CFrame = center
+        mob:SetAttribute("MidPoint", center)
     end
 end
+end
 
--- [[ ATTACK ENGINE - Replaced with FastAttack class (pastefy X6xLHpIv) ]]
--- loadstring FastMax helper
-pcall(function()
-    loadstring(game:HttpGet("https://raw.githubusercontent.com/AnhDzaiScript/Setting/refs/heads/main/FastMax.lua"))()
-end)
-
+-- [3tn ATTACK ENGINE] Native tool paths + farm multi-hit packet.
+do
 local _AtkModules = ReplicatedStorage:WaitForChild("Modules")
 local _AtkNet = _AtkModules:WaitForChild("Net")
 local _RegisterAttack = _AtkNet:WaitForChild("RE/RegisterAttack")
-local _RegisterHit    = _AtkNet:WaitForChild("RE/RegisterHit")
-local _ShootGunEvent  = _AtkNet:WaitForChild("RE/ShootGunEvent")
-local _GunValidator   = ReplicatedStorage:WaitForChild("Remotes"):WaitForChild("Validator2")
-
+local _RegisterHit = _AtkNet:WaitForChild("RE/RegisterHit")
+local _ShootGunEvent = _AtkNet:WaitForChild("RE/ShootGunEvent")
+local _GunValidator = ReplicatedStorage:WaitForChild("Remotes"):WaitForChild("Validator2")
 local _AtkConfig = {
-    AttackDistance  = 65,
-    AttackMobs      = true,
-    AttackPlayers   = true,
-    AttackCooldown  = 0.2,
-    ComboResetTime  = 0.3,
-    MaxCombo        = 4,
-    HitboxLimbs     = {"RightLowerArm", "RightUpperArm", "LeftLowerArm", "LeftUpperArm", "RightHand", "LeftHand"},
-    AutoClickEnabled = true,
+    AttackDistance = 65,
+    AttackMobs = true,
+    AttackPlayers = true,
+    AttackCooldown = 0.05,
+    ComboResetTime = 0.05,
+    MaxCombo = 2,
+    HitboxLimbs = {"RightLowerArm", "RightUpperArm", "LeftLowerArm", "LeftUpperArm", "RightHand", "LeftHand"},
+    AutoClickEnabled = true
 }
-
 local FastAttackClass = {}
 FastAttackClass.__index = FastAttackClass
-
 function FastAttackClass.new()
     local self = setmetatable({
-        Debounce        = 0,
-        ComboDebounce   = 0,
-        ShootDebounce   = 0,
-        M1Combo         = 0,
-        EnemyRootPart   = nil,
-        Connections     = {},
-        Overheat        = { Dragonstorm = { MaxOverheat = 3, Cooldown = 0, TotalOverheat = 0, Distance = 350, Shooting = false } },
-        ShootsPerTarget = { ["Dual Flintlock"] = 2 },
-        SpecialShoots   = { ["Skull Guitar"] = "TAP", ["Bazooka"] = "Position", ["Cannon"] = "Position", ["Dragonstorm"] = "Overheat" },
-    }, FastAttackClass)
-
+        Debounce = 0,
+        ComboDebounce = 0,
+        ShootDebounce = 0,
+        M1Combo = 0,
+        EnemyRootPart = nil,
+        Connections = {},
+        Overheat = {Dragonstorm = {MaxOverheat = 3, Cooldown = 0, TotalOverheat = 0, Distance = 350, Shooting = false}},
+        ShootsPerTarget = {["Dual Flintlock"] = 2},
+        SpecialShoots = {["Skull Guitar"] = "TAP", ["Bazooka"] = "Position", ["Cannon"] = "Position", ["Dragonstorm"] = "Overheat"}
+    }, FastAttackClass)    
     pcall(function()
-        self.CombatFlags  = require(_AtkModules.Flags).COMBAT_REMOTE_THREAD
+        self.CombatFlags = require(_AtkModules.Flags).COMBAT_REMOTE_THREAD
         self.ShootFunction = getupvalue(require(ReplicatedStorage.Controllers.CombatController).Attack, 9)
         local LocalScript = localPlayer:WaitForChild("PlayerScripts"):FindFirstChildOfClass("LocalScript")
         if LocalScript and getsenv then
             self.HitFunction = getsenv(LocalScript)._G.SendHitsToServer
         end
+    end)    
+    pcall(function()
+        local net = require(_AtkNet)
+        self.FarmRegisterAttack = net:RemoteEvent("RegisterAttack", true)
+        self.FarmRegisterHit = net:RemoteEvent("RegisterHit", true)
     end)
-
     return self
 end
-
 function FastAttackClass:IsEntityAlive(entity)
     local humanoid = entity and entity:FindFirstChild("Humanoid")
     return humanoid and humanoid.Health > 0
 end
-
 function FastAttackClass:CheckStun(Character, Humanoid, ToolTip)
     local Stun = Character:FindFirstChild("Stun")
     local Busy = Character:FindFirstChild("Busy")
@@ -960,47 +1283,45 @@ function FastAttackClass:CheckStun(Character, Humanoid, ToolTip)
     end
     return true
 end
-
 function FastAttackClass:GetBladeHits(Character, Distance)
     local Position = Character:GetPivot().Position
     local BladeHits = {}
-    Distance = Distance or _AtkConfig.AttackDistance
-
-    local function ProcessTargets(Folder)
+    self.EnemyRootPart = nil
+    Distance = Distance or _AtkConfig.AttackDistance    
+    local function ProcessTargets(Folder, CanAttack)
         for _, Enemy in ipairs(Folder:GetChildren()) do
-            if Enemy ~= Character and self:IsEntityAlive(Enemy) then
-                local BasePart = Enemy:FindFirstChild(_AtkConfig.HitboxLimbs[math.random(#_AtkConfig.HitboxLimbs)])
-                    or Enemy:FindFirstChild("HumanoidRootPart")
-                if BasePart and (Position - BasePart.Position).Magnitude <= Distance then
-                    if not self.EnemyRootPart then
-                        self.EnemyRootPart = BasePart
-                    else
-                        table.insert(BladeHits, { Enemy, BasePart })
+            pcall(function()
+                if Enemy ~= Character and self:IsEntityAlive(Enemy) then
+                    local BasePart = Enemy:FindFirstChild(_AtkConfig.HitboxLimbs[math.random(#_AtkConfig.HitboxLimbs)]) or Enemy:FindFirstChild("HumanoidRootPart")
+                    if BasePart and (Position - BasePart.Position).Magnitude <= Distance then
+                        if not self.EnemyRootPart then
+                            self.EnemyRootPart = BasePart
+                        else
+                            table.insert(BladeHits, {Enemy, BasePart})
+                            table.insert(BladeHits, {})
+                        end
                     end
                 end
-            end
+            end)
         end
-    end
-
-    if _AtkConfig.AttackMobs   then ProcessTargets(Workspace.Enemies) end
-    if _AtkConfig.AttackPlayers then ProcessTargets(Workspace.Characters) end
-
+    end    
+    if _AtkConfig.AttackMobs then pcall(ProcessTargets, Workspace.Enemies) end
+    if _AtkConfig.AttackPlayers then pcall(ProcessTargets, Workspace.Characters, true) end    
     return BladeHits
 end
-
 function FastAttackClass:GetClosestEnemy(Character, Distance)
-    local BladeHits = self:GetBladeHits(Character, Distance)
-    local Closest, MinDistance = nil, math.huge
-    for _, Hit in ipairs(BladeHits) do
-        local Magnitude = (Character:GetPivot().Position - Hit[2].Position).Magnitude
-        if Magnitude < MinDistance then
-            MinDistance = Magnitude
-            Closest = Hit[2]
+    local hits = self:GetBladeHits(Character, Distance)
+    local position = Character:GetPivot().Position
+    local closest = self.EnemyRootPart
+    local distance = closest and (position - closest.Position).Magnitude or math.huge
+    for _, hit in ipairs(hits) do
+        if hit[2] then
+            local current = (position - hit[2].Position).Magnitude
+            if current < distance then closest, distance = hit[2], current end
         end
     end
-    return Closest
+    return closest
 end
-
 function FastAttackClass:GetCombo()
     local Combo = (tick() - self.ComboDebounce) <= _AtkConfig.ComboResetTime and self.M1Combo or 0
     Combo = Combo >= _AtkConfig.MaxCombo and 1 or Combo + 1
@@ -1008,42 +1329,18 @@ function FastAttackClass:GetCombo()
     self.M1Combo = Combo
     return Combo
 end
-
-function FastAttackClass:GetValidator2()
-    local v1  = getupvalue(self.ShootFunction, 15)
-    local v2  = getupvalue(self.ShootFunction, 13)
-    local v3  = getupvalue(self.ShootFunction, 16)
-    local v4  = getupvalue(self.ShootFunction, 17)
-    local v5  = getupvalue(self.ShootFunction, 14)
-    local v6  = getupvalue(self.ShootFunction, 12)
-    local v7  = getupvalue(self.ShootFunction, 18)
-    local v8  = v6 * v2
-    local v9  = (v5 * v2 + v6 * v1) % v3
-    v9 = (v9 * v3 + v8) % v4
-    v5 = math.floor(v9 / v3)
-    v6 = v9 - v5 * v3
-    v7 = v7 + 1
-    setupvalue(self.ShootFunction, 15, v1)
-    setupvalue(self.ShootFunction, 13, v2)
-    setupvalue(self.ShootFunction, 16, v3)
-    setupvalue(self.ShootFunction, 17, v4)
-    setupvalue(self.ShootFunction, 14, v5)
-    setupvalue(self.ShootFunction, 12, v6)
-    setupvalue(self.ShootFunction, 18, v7)
-    return math.floor(v9 / v4 * 16777215), v7
-end
-
 function FastAttackClass:ShootInTarget(TargetPosition)
     local Character = localPlayer.Character
     if not self:IsEntityAlive(Character) then return end
+    
     local Equipped = Character:FindFirstChildOfClass("Tool")
-    if not Equipped or Equipped.ToolTip ~= "Gun" then return end
+    if not Equipped or Equipped.ToolTip ~= "Gun" then return end    
     local Cooldown = Equipped:FindFirstChild("Cooldown") and Equipped.Cooldown.Value or 0.3
-    if (tick() - self.ShootDebounce) < Cooldown then return end
+    if (tick() - self.ShootDebounce) < Cooldown then return end    
     local ShootType = self.SpecialShoots[Equipped.Name] or "Normal"
     if ShootType == "Position" or (ShootType == "TAP" and Equipped:FindFirstChild("RemoteEvent")) then
         Equipped:SetAttribute("LocalTotalShots", (Equipped:GetAttribute("LocalTotalShots") or 0) + 1)
-        _GunValidator:FireServer(self:GetValidator2())
+        _GunValidator:FireServer(self:GetValidator2())        
         if ShootType == "TAP" then
             Equipped.RemoteEvent:FireServer("TAP", TargetPosition)
         else
@@ -1057,10 +1354,35 @@ function FastAttackClass:ShootInTarget(TargetPosition)
         self.ShootDebounce = tick()
     end
 end
-
+function FastAttackClass:GetValidator2()
+    local v1 = getupvalue(self.ShootFunction, 15)
+    local v2 = getupvalue(self.ShootFunction, 13)
+    local v3 = getupvalue(self.ShootFunction, 16)
+    local v4 = getupvalue(self.ShootFunction, 17)
+    local v5 = getupvalue(self.ShootFunction, 14)
+    local v6 = getupvalue(self.ShootFunction, 12)
+    local v7 = getupvalue(self.ShootFunction, 18)
+    
+    local v8 = v6 * v2
+    local v9 = (v5 * v2 + v6 * v1) % v3
+    v9 = (v9 * v3 + v8) % v4
+    v5 = math.floor(v9 / v3)
+    v6 = v9 - v5 * v3
+    v7 = v7 + 1    
+    setupvalue(self.ShootFunction, 15, v1)
+    setupvalue(self.ShootFunction, 13, v2)
+    setupvalue(self.ShootFunction, 16, v3)
+    setupvalue(self.ShootFunction, 17, v4)
+    setupvalue(self.ShootFunction, 14, v5)
+    setupvalue(self.ShootFunction, 12, v6)
+    setupvalue(self.ShootFunction, 18, v7)
+    
+    return math.floor(v9 / v4 * 16777215), v7
+end
 function FastAttackClass:UseNormalClick(Character, Humanoid, Cooldown)
     self.EnemyRootPart = nil
     local BladeHits = self:GetBladeHits(Character)
+    
     if self.EnemyRootPart then
         _RegisterAttack:FireServer(Cooldown)
         if self.CombatFlags and self.HitFunction then
@@ -1070,117 +1392,132 @@ function FastAttackClass:UseNormalClick(Character, Humanoid, Cooldown)
         end
     end
 end
-
 function FastAttackClass:UseFruitM1(Character, Equipped, Combo)
-    local Targets = self:GetBladeHits(Character)
-    if not Targets[1] then return end
-    local Direction = (Targets[1][2].Position - Character:GetPivot().Position).Unit
-    Equipped.LeftClickRemote:FireServer(Direction, Combo)
+    self:GetBladeHits(Character)
+    if not self.EnemyRootPart then return end
+    local offset = self.EnemyRootPart.Position - Character:GetPivot().Position
+    if offset.Magnitude > 0.01 then Equipped.LeftClickRemote:FireServer(offset.Unit, Combo) end
 end
-
+-- 3tn Funcs:Attack packet, driven by the existing farm callers.
+function FastAttackClass:UseFarmHits(Character)
+    local args = {nil, {}, nil, "078da341"}
+    local position = Character:GetPivot().Position
+    for _, folderName in ipairs({"Enemies", "Characters"}) do
+        local folder = Workspace:FindFirstChild(folderName)
+        for _, mob in ipairs(folder and folder:GetChildren() or {}) do
+            local root = mob:FindFirstChild("HumanoidRootPart")
+            if mob ~= Character and root and self:IsEntityAlive(mob)
+                and (root.Position - position).Magnitude <= _AtkConfig.AttackDistance then
+                (self.FarmRegisterAttack or _RegisterAttack):FireServer(0)
+                args[1] = args[1] or mob:FindFirstChild("Head") or root
+                table.insert(args[2], {mob, root})
+                table.insert(args[2], mob)
+            end
+        end
+    end
+    if args[1] then (self.FarmRegisterHit or _RegisterHit):FireServer(unpack(args, 1, 4)) end
+end
 function FastAttackClass:Attack()
-    if not _AtkConfig.AutoClickEnabled or (tick() - self.Debounce) < _AtkConfig.AttackCooldown then return end
+    if getgenv().GhoulV3NoAutoClick or self.AttackBusy or getgenv().SkiderFastAttackInstance ~= self
+        or not _AtkConfig.AutoClickEnabled or (tick() - self.Debounce) < _AtkConfig.AttackCooldown then return end
     local Character = localPlayer.Character
     if not Character or not self:IsEntityAlive(Character) then return end
+    
     local Humanoid = Character.Humanoid
-    local Equipped  = Character:FindFirstChildOfClass("Tool")
+    local Equipped = Character:FindFirstChildOfClass("Tool")
     if not Equipped then return end
+    
     local ToolTip = Equipped.ToolTip
     if not table.find({"Melee", "Blox Fruit", "Sword", "Gun"}, ToolTip) then return end
+    
     local Cooldown = Equipped:FindFirstChild("Cooldown") and Equipped.Cooldown.Value or _AtkConfig.AttackCooldown
     if not self:CheckStun(Character, Humanoid, ToolTip) then return end
+    
     local Combo = self:GetCombo()
     Cooldown = Cooldown + (Combo >= _AtkConfig.MaxCombo and 0.05 or 0)
     self.Debounce = Combo >= _AtkConfig.MaxCombo and ToolTip ~= "Gun" and (tick() + 0.05) or tick()
+    
+    self.AttackBusy = true
+    local ok, err = pcall(function()
     if ToolTip == "Blox Fruit" and Equipped:FindFirstChild("LeftClickRemote") then
         self:UseFruitM1(Character, Equipped, Combo)
     elseif ToolTip == "Gun" then
         local Target = self:GetClosestEnemy(Character, 120)
-        if Target then self:ShootInTarget(Target.Position) end
+        if Target then
+            self:ShootInTarget(Target.Position)
+        end
+    elseif tick() < (self.FarmUntil or 0) then
+        if tick() - (self.FarmDebounce or 0) >= 0.06 then
+            self.FarmDebounce = tick()
+            self:UseFarmHits(Character)
+        end
     else
         self:UseNormalClick(Character, Humanoid, Cooldown)
     end
-end
-
--- Tạo instance và kết nối Heartbeat
-local _FastAttackInst = FastAttackClass.new()
-table.insert(_FastAttackInst.Connections, RunService.Heartbeat:Connect(function()
-    if Settings["Auto Click"] then
-        _FastAttackInst:Attack()
+    end)
+    self.AttackBusy = false
+    if not ok and tick() - (self.LastErrorAt or 0) >= 5 then
+        self.LastErrorAt = tick()
+        warn("[Skider Combat] " .. tostring(err))
     end
+end
+
+local instance = FastAttackClass.new()
+local previous = getgenv().SkiderFastAttackInstance
+if previous then
+    for _, connection in ipairs(previous.Connections or {}) do connection:Disconnect() end
+end
+getgenv().SkiderFastAttackInstance = instance
+getgenv().SkiderBnnCombatToken = nil
+getgenv().Flower3ClusterUntil = nil
+getgenv().SkiderCombatRevision = "3TN-20261010"
+print("[Skider Combat] 3TN-20261010 | 3tn attack + bringmob")
+table.insert(instance.Connections, RunService.Stepped:Connect(function()
+    if Settings["Auto Click"] or tick() < (instance.FarmUntil or 0) then instance:Attack() end
 end))
-
--- === Wrapper functions giữ nguyên API cho phần còn lại của script ===
-
-function AttackFunction(radius)
-    -- Gọi attack class trực tiếp qua Heartbeat; fallback manual invoke nếu cần
-    _FastAttackInst:Attack()
+function AttackFunction()
+    if getgenv().GhoulV3NoAutoClick then return end
+    instance.FarmUntil = tick() + 0.2
+    instance:Attack()
 end
-
 function AttackAOE(radius, includePlayers)
-    local Character = localPlayer.Character
-    if not Character then return nil end
-    _FastAttackInst.EnemyRootPart = nil
-    local hits = _FastAttackInst:GetBladeHits(Character, radius or 80)
-    return #hits > 0 and hits or nil
-end
-
-function FastAttack(target)
-    -- target hint: thu hẹp khoảng cách nếu cần, rồi gọi Attack
-    _FastAttackInst:Attack()
-end
-
-local fastAttackInstance = { Attack = function() _FastAttackInst:Attack() end }
-
-function ClickM1(target, wideRange)
     local character = localPlayer.Character
-    local root      = character and character:FindFirstChild("HumanoidRootPart")
-    local targetRoot = target and target:FindFirstChild("HumanoidRootPart")
-    local humanoid  = target and target:FindFirstChildOfClass("Humanoid")
-    if not root or not targetRoot or not humanoid or humanoid.Health <= 0
-        or (root.Position - targetRoot.Position).Magnitude >= 70 then return end
-    _FastAttackInst:Attack()
+    if not character then return nil end
+    local previousPlayers = _AtkConfig.AttackPlayers
+    if includePlayers ~= nil then _AtkConfig.AttackPlayers = includePlayers end
+    local hits = instance:GetBladeHits(character, radius or 80)
+    _AtkConfig.AttackPlayers = previousPlayers
+    local all = {}
+    if instance.EnemyRootPart then table.insert(all, {instance.EnemyRootPart.Parent, instance.EnemyRootPart}) end
+    for _, hit in ipairs(hits) do if hit[2] then table.insert(all, hit) end end
+    return #all > 0 and all or nil
 end
+FastAttack = AttackFunction
+function ClickM1(target)
+    local character = localPlayer.Character
+    local root = character and character:FindFirstChild("HumanoidRootPart")
+    local targetRoot = target and target:FindFirstChild("HumanoidRootPart")
+    if not root or not targetRoot or not IsMobAlive(target)
+        or (root.Position - targetRoot.Position).Magnitude > 65 then return end
+    AttackFunction()
+end
+AttackFlower3Cluster = ClickM1
 getgenv().ClickM1 = ClickM1
-
-getgenv().ClickM1Dungeon = function(target, wideRange)
+getgenv().ClickM1Dungeon = ClickM1
+getgenv().ClickM1Volcano = ClickM1
+getgenv().UseFruitM1 = function()
     local character = localPlayer.Character
-    local root      = character and character:FindFirstChild("HumanoidRootPart")
-    local targetRoot = target and target:FindFirstChild("HumanoidRootPart")
-    local humanoid  = target and target:FindFirstChildOfClass("Humanoid")
-    if not root or not targetRoot or not humanoid or humanoid.Health <= 0
-        or (root.Position - targetRoot.Position).Magnitude >= 70 then return end
-    _FastAttackInst:Attack()
-end
-
-getgenv().ClickM1Volcano = function(target, wideRange)
-    local character = localPlayer.Character
-    local root      = character and character:FindFirstChild("HumanoidRootPart")
-    local targetRoot = target and target:FindFirstChild("HumanoidRootPart")
-    local humanoid  = target and target:FindFirstChildOfClass("Humanoid")
-    if not root or not targetRoot or not humanoid or humanoid.Health <= 0
-        or (root.Position - targetRoot.Position).Magnitude >= 70 then return end
-    _FastAttackInst:Attack()
-end
-
-getgenv().UseFruitM1 = function(target, secondaryDirection)
-    local Character = localPlayer.Character
-    if not Character then return false end
-    local Equipped = Character:FindFirstChildOfClass("Tool")
-    if not Equipped or Equipped.ToolTip ~= "Blox Fruit" then return false end
-    if not Equipped:FindFirstChild("LeftClickRemote") then return false end
-    _FastAttackInst:UseFruitM1(Character, Equipped, _FastAttackInst:GetCombo())
+    local tool = character and character:FindFirstChildOfClass("Tool")
+    if getgenv().GhoulV3NoAutoClick or not tool or tool.ToolTip ~= "Blox Fruit"
+        or not tool:FindFirstChild("LeftClickRemote") then return false end
+    AttackFunction()
     return true
 end
 getgenv().UseFruitM1Boat = getgenv().UseFruitM1
-
 getgenv().PathClickM1 = {}
-
-getgenv().AttackFunctionnhungSuperTrial = function()
-    _AtkConfig.AttackPlayers = true
-    _FastAttackInst:Attack()
+getgenv().AttackFunctionnhungSuperTrial = AttackFunction
+getgenv().AttackFunctionnhungSuper = AttackFunction
 end
-getgenv().AttackFunctionnhungSuper = getgenv().AttackFunctionnhungSuperTrial
 
 -- KillMonster tu loader.lua: ham tieu diet quai/boss chuan muc, on dinh
 function KillMonster(_v, fallbackCFrame)
@@ -1204,9 +1541,8 @@ function KillMonster(_v, fallbackCFrame)
                         hrp = v.PrimaryPart or v:FindFirstChild("HumanoidRootPart")
                         if not hrp then break end
 
-                        local targetPos = hrp.Position + Vector3.new(0, 25, 7)
                         local dist = (char.HumanoidRootPart.Position - hrp.Position).Magnitude
-                        ToTarget(CFrame.new(targetPos))
+                        TweenManager.FollowMob(v, CFrame.new(0, 25, 7), true)
 
                         if dist <= 50 then
                             BringMob(v)
@@ -1247,21 +1583,92 @@ end)
 -- 4. MISSING HELPER FUNCTIONS (ngu.md Section 2)
 --------------------------------------------------------------------------------
 
+function DetectCurrentSea()
+    -- MAP is more reliable than PlaceId after the Blox Fruits place migration.
+    local mapName = tostring(Workspace:GetAttribute("MAP") or "")
+    local seaFromMap = tonumber(mapName:lower():match("sea%s*(%d+)"))
+    if seaFromMap and seaFromMap >= 1 and seaFromMap <= 3 then
+        return seaFromMap, "MAP=" .. mapName
+    end
+
+    local currentPlaceId = tonumber(game.PlaceId)
+    if currentPlaceId == 2753915549 or currentPlaceId == 85211729168715 then
+        return 1, "PlaceId=" .. tostring(currentPlaceId)
+    elseif currentPlaceId == 4442272183 or currentPlaceId == 79091703265657 then
+        return 2, "PlaceId=" .. tostring(currentPlaceId)
+    elseif currentPlaceId == 7449423635 or currentPlaceId == 100117331123089 then
+        return 3, "PlaceId=" .. tostring(currentPlaceId)
+    end
+    return nil, "MAP=" .. mapName .. ", PlaceId=" .. tostring(currentPlaceId)
+end
+
+function ResolveTargetSea(placeId)
+    local targetPlaceId = tonumber(placeId)
+    if targetPlaceId == 2753915549 or targetPlaceId == 85211729168715
+        or targetPlaceId == tonumber(getgenv().CheckPlaceId3) then
+        return 1
+    elseif targetPlaceId == 4442272183 or targetPlaceId == 79091703265657
+        or targetPlaceId == tonumber(getgenv().CheckPlaceId2) then
+        return 2
+    elseif targetPlaceId == 7449423635 or targetPlaceId == 100117331123089
+        or targetPlaceId == tonumber(getgenv().CheckPlaceId) then
+        return 3
+    end
+    return nil
+end
+
 function GoToSea(placeId)
-    if not placeId or game.PlaceId == placeId then
+    if not placeId then
         return true
     end
-    if placeId == 4442272183 and game.PlaceId ~= 4442272183 then
-        ReplicatedStorage.Remotes.CommF_:InvokeServer("TravelDressrosa")
-        return false
-    elseif placeId == 7449423635 and game.PlaceId ~= 7449423635 then
-        ReplicatedStorage.Remotes.CommF_:InvokeServer("TravelZou")
-        return false
-    elseif placeId == 2753915549 and game.PlaceId ~= 2753915549 then
-        ReplicatedStorage.Remotes.CommF_:InvokeServer("TravelMain")
+
+    local currentSea, detectionSource = DetectCurrentSea()
+    local targetSea = ResolveTargetSea(placeId)
+
+    -- A race worker may ask for Sea 2 again while the Tyrant fragment worker
+    -- is travelling to/farming in Sea 3. Keep fragment farming as the sole
+    -- owner of sea travel until its requested balance has been reached.
+    local fragmentTarget = tonumber(getgenv().TyrantFragmentFarmRequired) or 0
+    local currentFragments = 0
+    pcall(function() currentFragments = tonumber(localPlayer.Data.Fragments.Value) or 0 end)
+    if fragmentTarget > 0 and currentFragments < fragmentTarget and targetSea ~= 3 then
+        targetSea = 3
+        placeId = tonumber(getgenv().CheckPlaceId) or 7449423635
+        getgenv().TyrantFragmentFarmActive = true
+        getgenv().TyrantFragmentStatus = "TRAVEL_SEA_3"
+    end
+    if tonumber(game.PlaceId) == tonumber(placeId) or (targetSea and currentSea == targetSea) then
+        if getgenv().SeaTravelTarget then
+            print(string.format("[Sea Travel] Arrived Sea %s (%s)", tostring(targetSea or currentSea), detectionSource))
+        end
+        getgenv().SeaTravelTarget = nil
+        getgenv().SeaTravelLastAt = 0
+        return true
+    end
+
+    if not targetSea then
+        warn("[Sea Travel] Unknown target place id: " .. tostring(placeId))
         return false
     end
-    return true
+
+    -- The upgrade loop runs frequently.  Throttle the remote so it cannot
+    -- spam TravelDressrosa/TravelZou/TravelMain while Roblox is teleporting.
+    local now = tick()
+    if getgenv().SeaTravelTarget ~= targetSea or now - (getgenv().SeaTravelLastAt or 0) >= 8 then
+        getgenv().SeaTravelTarget = targetSea
+        getgenv().SeaTravelLastAt = now
+        local travelRemote = targetSea == 1 and "TravelMain"
+            or targetSea == 2 and "TravelDressrosa"
+            or "TravelZou"
+        print(string.format("[Sea Travel] Sea %s -> Sea %s via %s (%s)", tostring(currentSea or "?"), tostring(targetSea), travelRemote, detectionSource))
+        local ok, travelError = pcall(function()
+            ReplicatedStorage.Remotes.CommF_:InvokeServer(travelRemote)
+        end)
+        if not ok then
+            warn("[Sea Travel] " .. travelRemote .. " failed: " .. tostring(travelError))
+        end
+    end
+    return false
 end
 
 local _hopTried = {}
@@ -1277,7 +1684,16 @@ local function getServerBrowser()
     return sb
 end
 
-local function teleportViaServerBrowser(jobId)
+local function teleportViaServerBrowser(jobId, placeId)
+    if placeId ~= nil and tonumber(placeId) ~= tonumber(game.PlaceId) then
+        warn(string.format(
+            "[ServerBrowser] Blocked cross-place JobId %s: target=%s current=%s",
+            tostring(jobId), tostring(placeId), tostring(game.PlaceId)
+        ))
+        return false
+    end
+    jobId = tostring(jobId or "")
+    if #jobId < 10 or jobId == tostring(game.JobId) then return false end
     local sb = getServerBrowser()
     if sb then
         local ok = pcall(function()
@@ -1288,21 +1704,36 @@ local function teleportViaServerBrowser(jobId)
     return false
 end
 
-local function getOpenServers(maxPlayers)
+local function getOpenServers(maxPlayers, maxPages, minPlayers)
     maxPlayers = maxPlayers or 11
+    maxPages = maxPages or 3
+    minPlayers = minPlayers or 0
     local serverList = {}
     local sb = getServerBrowser()
 
     -- 1. Thử lấy danh sách từ __ServerBrowser của game
     if sb then
-        for page = 1, 3 do
+        for page = 1, maxPages do
             local ok, res = pcall(function() return sb:InvokeServer(page) end)
             if ok and type(res) == "table" and next(res) ~= nil then
                 for jid, data in pairs(res) do
-                    local idStr = tostring(jid or (type(data) == "table" and data.JobId) or "")
-                    local count = type(data) == "table" and tonumber(data.Count or data.count or data.Players or data.playing) or 0
-                    if idStr ~= "" and idStr ~= tostring(game.JobId) and not _hopTried[idStr] and count <= maxPlayers then
-                        table.insert(serverList, { id = idStr, count = count })
+                    local idValue = type(data) == "table"
+                        and (data.JobId or data.jobId or data.jobid or data.JobID or data.id)
+                        or nil
+                    local idStr = tostring(idValue or jid or "")
+                    local count = type(data) == "table"
+                        and tonumber(data.Count or data.count or data.Players or data.players or data.playing or data.PlayerCount)
+                        or 0
+                    local listedPlaceId = type(data) == "table"
+                        and tonumber(data.PlaceId or data.placeId or data.placeid or data.PlaceID)
+                        or nil
+                    -- __ServerBrowser is scoped to the current place when it does
+                    -- not include PlaceId. If it does include one, require an exact
+                    -- match so a Sea 3 JobId can never be used for another sub-place.
+                    local correctPlace = listedPlaceId == nil or listedPlaceId == tonumber(game.PlaceId)
+                    if #idStr >= 10 and correctPlace and idStr ~= tostring(game.JobId)
+                        and not _hopTried[idStr] and count >= minPlayers and count <= maxPlayers then
+                        table.insert(serverList, { id = idStr, count = count, placeId = listedPlaceId or game.PlaceId })
                     end
                 end
                 if #serverList >= 5 then break end
@@ -1310,23 +1741,29 @@ local function getOpenServers(maxPlayers)
         end
     end
 
-    -- 2. Nếu __ServerBrowser chưa trả về đủ, lập tức lấy qua Roblox Public API (luôn có sẵn 100 server)
+    -- Keep API discovery as a fallback, but query only the exact current PlaceId.
+    -- Joining still goes through __ServerBrowser below in HopServer.
     if #serverList == 0 then
         pcall(function()
             local url = string.format(
-                "https://games.roblox.com/v1/games/%s/servers/Public?sortOrder=Asc&limit=100&excludeFullGames=true",
-                tostring(game.PlaceId)
+                "https://games.roblox.com/v1/games/%s/servers/Public?sortOrder=%s&limit=100&excludeFullGames=true",
+                tostring(game.PlaceId), minPlayers >= 8 and "Desc" or "Asc"
             )
             local req = game:HttpGet(url)
             if req and req ~= "" then
                 local body = HttpService:JSONDecode(req)
                 if body and type(body.data) == "table" then
-                    for _, s in ipairs(body.data) do
-                        local sId = tostring(s.id or "")
-                        local sPlaying = tonumber(s.playing) or 0
-                        local sMax = tonumber(s.maxPlayers) or 12
-                        if sId ~= "" and sId ~= tostring(game.JobId) and not _hopTried[sId] and sPlaying < sMax and sPlaying <= maxPlayers then
-                            table.insert(serverList, { id = sId, count = sPlaying })
+                    for _, server in ipairs(body.data) do
+                        local id = tostring(server.id or "")
+                        local players = tonumber(server.playing) or 0
+                        local capacity = tonumber(server.maxPlayers) or 12
+                        if #id >= 10 and id ~= tostring(game.JobId) and not _hopTried[id]
+                            and players < capacity and players >= minPlayers and players <= maxPlayers then
+                            table.insert(serverList, {
+                                id = id,
+                                count = players,
+                                placeId = tonumber(game.PlaceId),
+                            })
                         end
                     end
                 end
@@ -1337,7 +1774,12 @@ local function getOpenServers(maxPlayers)
     return serverList
 end
 
-function HopServer()
+function HopServer(minPlayers)
+    if getgenv().SkiderHopServerBusy then return false end
+    getgenv().SkiderHopServerBusy = true
+    task.delay(8, function()
+        getgenv().SkiderHopServerBusy = false
+    end)
     task.spawn(function()
         pcall(function()
             if uiLibrary and uiLibrary.CreateNoti then
@@ -1345,10 +1787,11 @@ function HopServer()
             end
         end)
 
-        local pool = getOpenServers(11)
+        local pool = getOpenServers(11, 3, minPlayers)
 
         if #pool > 0 then
-            local chosen = pool[math.random(1, #pool)]
+            if minPlayers then table.sort(pool, function(a, b) return a.count > b.count end) end
+            local chosen = pool[minPlayers and 1 or math.random(1, #pool)]
             _hopTried[chosen.id] = true
             pcall(function()
                 if uiLibrary and uiLibrary.CreateNoti then
@@ -1359,15 +1802,16 @@ function HopServer()
                     })
                 end
             end)
-            teleportViaServerBrowser(chosen.id)
+            teleportViaServerBrowser(chosen.id, chosen.placeId)
             return true
         else
             -- Nếu đã thử hết server trong danh sách thì xóa tried để tìm lại
             table.clear(_hopTried)
             _hopTried[tostring(game.JobId)] = true
-            local pool2 = getOpenServers(11)
+            local pool2 = getOpenServers(11, 3, minPlayers)
             if #pool2 > 0 then
-                local chosen = pool2[math.random(1, #pool2)]
+                if minPlayers then table.sort(pool2, function(a, b) return a.count > b.count end) end
+                local chosen = pool2[minPlayers and 1 or math.random(1, #pool2)]
                 _hopTried[chosen.id] = true
                 pcall(function()
                     if uiLibrary and uiLibrary.CreateNoti then
@@ -1378,7 +1822,7 @@ function HopServer()
                         })
                     end
                 end)
-                teleportViaServerBrowser(chosen.id)
+                teleportViaServerBrowser(chosen.id, chosen.placeId)
                 return true
             end
         end
@@ -1389,84 +1833,282 @@ function HopLessAll()
     HopServer()
 end
 
+function SetCuttayPullLeverStatusRuntime(text)
+    text = tostring(text or "working")
+    getgenv().CuttayPullLeverStatus = text
+    if getgenv().Mode == "CuttayV4" then
+        getgenv().CuttayV4Phase = "PULL_LEVER"
+        getgenv().CuttayV4Status = "Pull Lever: " .. text
+    end
+end
+
 function SpecialHop(targetName)
+    if tostring(targetName):lower():gsub("%s+", "") == "cursedcaptain" then
+        if getgenv().CursedCaptainHopBusy or tick() < (getgenv().CursedCaptainHopNextAt or 0) then
+            return false
+        end
+        getgenv().CursedCaptainHopBusy = true
+        local ok, sent = pcall(function()
+            local body = game:HttpGet("https://apiibf.kurinian-hub.xyz/api/bloxfruit/cursedcaptain")
+            local data = HttpService:JSONDecode(body)
+            if type(data) ~= "table" or type(data.servers) ~= "table" then
+                error("expected servers[] from Cursed Captain API")
+            end
+            local candidates = {}
+            for _, row in ipairs(data.servers) do
+                if type(row) == "table" then
+                    local id = tostring(row.jobid or "")
+                    local placeId, players = tonumber(row.placeid), tonumber(row.players)
+                    local name = tostring(row.name or ""):lower():gsub("%s+", "")
+                    local h, m, s = tostring(row.age or ""):match("^%s*(%d+):(%d+):(%d+)%s*$")
+                    local age = h and tonumber(m) < 60 and tonumber(s) < 60
+                        and (tonumber(h) * 3600 + tonumber(m) * 60 + tonumber(s)) or nil
+                    if placeId == tonumber(game.PlaceId) and tonumber(row.sea) == 2
+                        and players and players >= 2 and players <= 8
+                        and age ~= nil
+                        and name == "cursedcaptain" and #id >= 10
+                        and id ~= tostring(game.JobId) and not _hopTried[id]
+                    then
+                        table.insert(candidates, {
+                            id = id, placeId = placeId, players = players,
+                            age = age, ageText = tostring(row.age),
+                        })
+                    end
+                end
+            end
+            table.sort(candidates, function(a, b)
+                if a.age ~= b.age then return a.age < b.age end
+                if a.players ~= b.players then return a.players < b.players end
+                return a.id < b.id
+            end)
+            local chosen = candidates[1]
+            if not chosen then
+                SetRaceUpgradeStatus("Ghoul: no Cursed Captain API server for current PlaceId with 2-8 players")
+                return false
+            end
+            _hopTried[chosen.id] = true
+            TweenManager.CancelCurrent()
+            local message = string.format("Ghoul: join Cursed Captain %s | PlaceId %s | %d players | age %s",
+                chosen.id:sub(1, 8), tostring(chosen.placeId), chosen.players, chosen.ageText)
+            SetRaceUpgradeStatus(message)
+            if getgenv().Mode == "CuttayV4" then
+                getgenv().CuttayV4Status = message
+            end
+            -- One join request per second; keep exact current-PlaceId validation.
+            getgenv().JoinV4LastHopAttempt = {
+                JobId = chosen.id, PlaceId = chosen.placeId,
+                SourceJobId = tostring(game.JobId), At = tick(),
+            }
+            return teleportViaServerBrowser(chosen.id, chosen.placeId)
+        end)
+        getgenv().CursedCaptainHopNextAt = tick() + 1
+        getgenv().CursedCaptainHopBusy = false
+        if not ok then warn("[Cursed Captain API] " .. tostring(sent)) end
+        return ok and sent == true
+    end
     if tostring(targetName):lower():find("mirage", 1, true) then
-        if getgenv().MirageApiHopBusy then return end
+        if getgenv().MirageApiHopBusy then return false end
         getgenv().MirageApiHopBusy = true
 
         local function releaseHopLock()
-            task.delay(8, function()
-                getgenv().MirageApiHopBusy = false
-            end)
+            task.delay(8, function() getgenv().MirageApiHopBusy = false end)
         end
 
+        SetCuttayPullLeverStatusRuntime("fetching Mirage API for PlaceId " .. tostring(game.PlaceId))
         local ok, data = pcall(function()
             local body = game:HttpGet("https://apiibf.kurinian-hub.xyz/api/bloxfruit/mirage")
             return HttpService:JSONDecode(body)
         end)
 
         if ok and type(data) == "table" and type(data.servers) == "table" then
+            local MAX_AGE = 900
+
             local function ageSeconds(value)
-                local h, m, s = tostring(value or ""):match("^(%d+):(%d+):(%d+)$")
+                local h, m, s = tostring(value or ""):match("^%s*(%d+):(%d+):(%d+)%s*$")
                 return h and (tonumber(h) * 3600 + tonumber(m) * 60 + tonumber(s)) or math.huge
             end
 
-            local candidates = {}
+            local validServers = {}
+            local hasExplicitMirageName = false
+            local hasAnyServerName = false
             for _, server in ipairs(data.servers) do
-                local jobId = tostring(server.jobid or "")
-                local placeId = tonumber(server.placeid)
-                local players = tonumber(server.players)
-                if jobId ~= ""
-                    and jobId ~= tostring(game.JobId)
-                    and placeId
-                    and tonumber(server.sea) == 3
-                    and players and players > 0 and players < 12
-                    and not _hopTried[jobId]
+                if type(server) == "table" then
+                    local jobId = tostring(server.jobid or server.jobId or server.JobId or "")
+                    local placeId = tonumber(server.placeid or server.placeId or server.PlaceId)
+                    local players = tonumber(server.players or server.Players)
+                    local maxPlayers = tonumber(server.maxplayers or server.maxPlayers or server.MaxPlayers) or 12
+                    local sea = tonumber(server.sea or server.Sea)
+                    local age = ageSeconds(server.age or server.Age)
+                    local name = tostring(server.name or server.Name or ""):match("^%s*(.-)%s*$")
+                    local isExplicitMirage = name:lower() == "mirage"
+
+                    -- __ServerBrowser only accepts a JobId from the exact current
+                    -- PlaceId. `sea`, when supplied, must also identify Sea 3.
+                    local correctSea3Place = placeId == tonumber(game.PlaceId)
+                        and (sea == nil or sea == 3)
+                    local notFull = players ~= nil and maxPlayers > 0
+                        and players >= 0 and players < maxPlayers
+
+                    if #jobId >= 10
+                        and jobId ~= tostring(game.JobId)
+                        and correctSea3Place
+                        and notFull
+                        and age <= MAX_AGE
+                        and not _hopTried[jobId]
+                    then
+                        local parsed = {
+                            jobId = jobId,
+                            placeId = placeId,
+                            players = players,
+                            maxPlayers = maxPlayers,
+                            age = age,
+                            ageText = tostring(server.age or server.Age or "?"),
+                            name = name,
+                            isExplicitMirage = isExplicitMirage,
+                        }
+                        table.insert(validServers, parsed)
+                        if name ~= "" then
+                            hasAnyServerName = true
+                        end
+                        if isExplicitMirage then
+                            hasExplicitMirageName = true
+                        end
+                    end
+                end
+            end
+
+            local candidates = {}
+            for _, server in ipairs(validServers) do
+                -- Prefer the exact `Mirage` label whenever it exists. Only use
+                -- every valid row as fallback when the API provides no names.
+                if (hasExplicitMirageName and server.isExplicitMirage)
+                    or (not hasExplicitMirageName and not hasAnyServerName)
                 then
-                    table.insert(candidates, {
-                        jobId = jobId,
-                        placeId = placeId,
-                        players = players,
-                        age = ageSeconds(server.age),
-                        ageText = tostring(server.age or "?"),
-                    })
+                    table.insert(candidates, server)
                 end
             end
 
             table.sort(candidates, function(a, b)
-                if a.players ~= b.players then return a.players < b.players end
-                return a.age < b.age
+                if a.age ~= b.age then return a.age < b.age end
+                return a.players < b.players
             end)
 
             local chosen = candidates[1]
             if chosen then
                 _hopTried[chosen.jobId] = true
+                SetCuttayPullLeverStatusRuntime(string.format(
+                    "Mirage API candidate | PlaceId %s | %d/%d | age %s | joining via __ServerBrowser",
+                    tostring(chosen.placeId), chosen.players, chosen.maxPlayers, chosen.ageText
+                ))
                 pcall(function()
                     uiLibrary.CreateNoti({
                         Title = "Skider Hub V4",
-                        Desc = string.format("Mirage API: %d player | age %s", chosen.players, chosen.ageText),
+                        Desc = string.format(
+                            "Mirage API: Place %s | %d/%d | age %s",
+                            tostring(chosen.placeId), chosen.players, chosen.maxPlayers, chosen.ageText
+                        ),
                         ShowTime = 4,
                     })
                 end)
-                local teleported = pcall(function()
-                    TeleportService:TeleportToPlaceInstance(chosen.placeId, chosen.jobId, localPlayer)
-                end)
+                local teleported = teleportViaServerBrowser(chosen.jobId, chosen.placeId)
                 releaseHopLock()
                 if teleported then return true end
+            else
+                SetCuttayPullLeverStatusRuntime(
+                    "Mirage API has no non-full server <=15m for current PlaceId; fallback server hop"
+                )
             end
+        else
+            SetCuttayPullLeverStatusRuntime("Mirage API invalid/unavailable (expected servers[]); fallback server hop")
         end
 
         getgenv().MirageApiHopBusy = false
-        HopServer()
-        return false
+        return HopServer()
     end
-    HopServer()
+    return HopServer()
+end
+
+function SeaBeastHealth(mob)
+    if not mob then return nil end
+    local health = mob:FindFirstChild("Health") or mob:FindFirstChildOfClass("Humanoid")
+    if health then
+        if health:IsA("Humanoid") then return health.Health, health.MaxHealth end
+        if health:IsA("NumberValue") or health:IsA("IntValue") then return health.Value end
+    end
+    local billboard = mob:FindFirstChild("HealthBBG", true)
+    for _, label in ipairs(billboard and billboard:GetDescendants() or {}) do
+        if label:IsA("TextLabel") then
+            local current, maximum = label.Text:gsub(",", ""):match("(%d+)%s*/%s*(%d+)")
+            if current then return tonumber(current), tonumber(maximum) end
+        end
+    end
+    return nil
+end
+
+function IsSeaBeastAlive(mob)
+    if not mob or not mob:IsDescendantOf(Workspace) then return false end
+    local root = mob:FindFirstChild("HumanoidRootPart")
+    if not root or not root:IsA("BasePart") then return false end
+    local health = SeaBeastHealth(mob)
+    return health == nil or health > 0
+end
+
+function StopSeaBeastCombat()
+    _G.SHOULDSPAMSKILLS = false
+    getgenv().SeaBeastCombatTarget = nil
+    getgenv().FishmanMoveTarget = nil
+    getgenv().AimPos = nil
+    TweenManager.CancelTweenOnly()
 end
 
 function TeleportSeaEvents(mob)
-    if mob and mob:FindFirstChild("HumanoidRootPart") then
-        ToTarget(mob.HumanoidRootPart.CFrame * CFrame.new(0, 50, 0))
+    if not IsSeaBeastAlive(mob) then return false end
+    local mobRoot = mob and mob:FindFirstChild("HumanoidRootPart")
+    local playerRoot = localPlayer.Character and localPlayer.Character:FindFirstChild("HumanoidRootPart")
+    if not mobRoot or not playerRoot then return end
+    -- Boat exit from bnn.lua's toTarget; finish jumping before starting a tween.
+    local humanoid = localPlayer.Character:FindFirstChildOfClass("Humanoid")
+    if humanoid and humanoid.Sit then
+        TweenManager.CancelCurrent()
+        task.wait(0.1)
+        getgenv().noclip = false
+        VirtualInputManager:SendKeyEvent(true, "Space", false, game)
+        task.wait()
+        VirtualInputManager:SendKeyEvent(false, "Space", false, game)
+        task.wait(0.1)
+        local effects = playerRoot:FindFirstChild("EffectsSY")
+        if effects then effects:Destroy() end
+        humanoid.Jump = true
+        task.wait(0.1)
+        playerRoot.CFrame = playerRoot.CFrame * CFrame.new(0, 10, 0)
+        return false
     end
+
+    -- Use a world-space vertical offset. Multiplying the Sea Beast CFrame made
+    -- the destination rotate/tilt with the model and produced camera jerks.
+    local floorY = 60
+    local origin = Workspace:FindFirstChild("_WorldOrigin")
+    local locations = origin and origin:FindFirstChild("Locations")
+    local trial = locations and locations:FindFirstChild("Trial of Water")
+    if trial and (mobRoot.Position - trial.Position).Magnitude <= 1500 then
+        floorY = math.max(floorY, trial.Position.Y + 20)
+    end
+    local targetCFrame = CFrame.new(mobRoot.Position.X, math.max(floorY, mobRoot.Position.Y + 50), mobRoot.Position.Z)
+    local distance = (playerRoot.Position - targetCFrame.Position).Magnitude
+    local lastTarget = getgenv().FishmanMoveTarget
+    local targetMoved = typeof(lastTarget) ~= "Vector3"
+        or (lastTarget - targetCFrame.Position).Magnitude >= 30
+    local tweenPlaying = CurrentTween and CurrentTween.PlaybackState == Enum.PlaybackState.Playing
+
+    -- Do not cancel/recreate the same tween every frame. Let one route finish;
+    -- only replace it if the moving Sea Beast displaced the target by 30 studs.
+    if distance > 18 and (not tweenPlaying or targetMoved) then
+        getgenv().FishmanMoveTarget = targetCFrame.Position
+        ToTarget(targetCFrame, false, true)
+    elseif distance <= 18 and tweenPlaying then
+        TweenManager.CancelTweenOnly()
+    end
+    return true
 end
 
 function BorrowTempleOfTime()
@@ -1709,6 +2351,27 @@ function CheckNameBoss(name)
     return nil
 end
 
+-- Human V3 needs two different boss lookups:
+--   * Workspace.Enemies = the live boss that can be attacked.
+--   * ReplicatedStorage = the boss template whose root marks its spawn area.
+-- bnn.lua follows the template while waiting. Treating the template as merely
+-- "not spawned" and standing still can leave Human V3 stuck forever.
+local function FindLiveBoss(name)
+    local enemies = Workspace:FindFirstChild("Enemies")
+    if not enemies then return nil end
+    for _, boss in ipairs(enemies:GetChildren()) do
+        if boss.Name == name and IsMobAlive(boss) then return boss end
+    end
+    return nil
+end
+
+local function FindBossTemplate(name)
+    for _, boss in ipairs(ReplicatedStorage:GetChildren()) do
+        if boss.Name == name and boss:FindFirstChild("HumanoidRootPart") then return boss end
+    end
+    return nil
+end
+
 function DetectPartSpawnMob(name, skipIgnored)
     local function clean(value)
         return value:gsub(" %p?Lv%.? %d+%p?", "")
@@ -1769,19 +2432,26 @@ function IsMobAlive(mob)
     return mob and mob.Parent and mob:FindFirstChild("Humanoid") and mob.Humanoid.Health > 0 and mob:FindFirstChild("HumanoidRootPart")
 end
 
+do
+local lastSized = setmetatable({}, {__mode = "k"})
 function SizePart(mob)
     getgenv().AttackingMob = mob
     local root = mob and mob.Parent and mob:FindFirstChild("HumanoidRootPart")
     if not root or localPlayer:DistanceFromCharacter(root.Position) > 50 then return end
+    if tick() - (lastSized[mob] or 0) < 0.25 then return end
+    lastSized[mob] = tick()
     for _, part in ipairs(mob:GetDescendants()) do
         if (part:IsA("Part") or part:IsA("MeshPart")) and part.CanCollide then
             part.CanCollide = false
         end
     end
 end
+end
 
-function EquipTool(name)
+function EquipTool(name, seaBeastWorker, ghoulSkillWorker)
     if not name then return end
+    if getgenv().GhoulV3NoAutoClick and not ghoulSkillWorker then return end
+    if _G.SHOULDSPAMSKILLS and getgenv().SeaBeastCombatTarget and not seaBeastWorker and not ghoulSkillWorker then return end
     local char = localPlayer.Character
     if not char or not char:FindFirstChild("Humanoid") then return end
     for _, tool in ipairs(localPlayer.Backpack:GetChildren()) do
@@ -1810,6 +2480,8 @@ function NameWeapon(weaponType)
 end
 
 function UsedualFlock()
+    if getgenv().GhoulV3NoAutoClick then return end
+    if _G.SHOULDSPAMSKILLS and getgenv().SeaBeastCombatTarget then return end
     local weaponName = NameWeapon(Settings["Select Weapon"] or "Melee")
     local character = localPlayer.Character
     local humanoid = character and character:FindFirstChildOfClass("Humanoid")
@@ -1830,11 +2502,11 @@ function FFCMatch(model, pattern)
     return nil
 end
 
-function AutoAllSkill(pvp)
+function AutoAllSkill(pvp, keyDelay)
     local skills = {"Z", "X", "C", "V", "F"}
     for _, k in ipairs(skills) do
         VirtualInputManager:SendKeyEvent(true, k, false, game)
-        task.wait(0.05)
+        task.wait(keyDelay or 0.05)
         VirtualInputManager:SendKeyEvent(false, k, false, game)
     end
 end
@@ -1843,7 +2515,17 @@ function GetNearestChest()
     local nearest, minDist = nil, 99999
     local hrp = localPlayer.Character and localPlayer.Character:FindFirstChild("HumanoidRootPart")
     if not hrp then return nil end
-    for _, v in ipairs(Workspace:GetDescendants()) do
+
+    -- Tagged chests are much cheaper to scan than every Workspace descendant.
+    -- Fall back to the full scan only when the game has not tagged any chest.
+    local candidates = {}
+    pcall(function()
+        candidates = game:GetService("CollectionService"):GetTagged("_ChestTagged")
+    end)
+    if #candidates == 0 then
+        candidates = Workspace:GetDescendants()
+    end
+    for _, v in ipairs(candidates) do
         if (v.Name == "Chest1" or v.Name == "Chest2" or v.Name == "Chest3") and v:IsA("BasePart") and v.CanTouch and not v:FindFirstChild("Ignored") and not v:GetAttribute("IsDisabled") then
             local dist = (v.Position - hrp.Position).Magnitude
             if dist < minDist then
@@ -2005,12 +2687,68 @@ function TakeFruitInventory(bool)
     local inv = ReplicatedStorage.Remotes.CommF_:InvokeServer("getInventory")
     if type(inv) == "table" then
         for _, itm in ipairs(inv) do
-            if itm.Type == "Fruit" or string.find(itm.Name, "Fruit") then
+            if itm.Type == "Blox Fruit" or itm.Type == "Fruit"
+                or string.find(tostring(itm.Name or ""), "Fruit") then
                 return itm.Name
             end
         end
     end
     return nil
+end
+
+-- Cyborg V3 uses the current Inventory controller first because the legacy
+-- CommF_ getInventory response is patched on newer game builds.
+function TakeCyborgV3FruitInventory()
+    if InventoryController and ItemConfig and InventoryController:GetIfInitialized() then
+        local ok, tiles = pcall(function() return InventoryController:GetTiles() end)
+        if ok and type(tiles) == "table" then
+            local cheapestValue, cheapestName = math.huge, nil
+            for _, tile in ipairs(tiles) do
+                local cfg
+                pcall(function() cfg = ItemConfig.match(tile.ItemId):asNullable() end)
+                if cfg then
+                    local itemType = cfg.Type or (cfg.Index and cfg.Index.Type)
+                    local displayName = cfg.DisplayName or cfg.Name
+                    local value = tonumber(cfg.Value or cfg.Price or 0) or 0
+                    if itemType == "Blox Fruit" and displayName and value < cheapestValue then
+                        cheapestValue, cheapestName = value, displayName
+                    end
+                end
+            end
+            if cheapestName then return cheapestName end
+        end
+    end
+    return TakeFruitInventory(true)
+end
+
+-- Current Blox Fruits fruit gacha API. Kept isolated for the Cyborg V3
+-- physical-fruit requirement so other fruit/raid workflows are unchanged.
+getgenv().CuttayCyborgV3Gacha = getgenv().CuttayCyborgV3Gacha or {}
+getgenv().CuttayCyborgV3Gacha.LastBuyAt = getgenv().CuttayCyborgV3Gacha.LastBuyAt or -math.huge
+getgenv().CuttayCyborgV3Gacha.Remote = ReplicatedStorage
+    :WaitForChild("Modules")
+    :WaitForChild("Net")
+    :FindFirstChild("RF/GachaNetworkRF") -- Optional Cyborg remote must not stall other races.
+getgenv().CuttayCyborgV3Gacha.CheckCooldown = function(self)
+    self.Remote = self.Remote or ReplicatedStorage.Modules.Net:FindFirstChild("RF/GachaNetworkRF")
+    if not self.Remote then return false end
+    local ok, response = pcall(function()
+        return self.Remote:InvokeServer({ Context = "Check", BoxName = "ZiolesGacha" })
+    end)
+    return ok and type(response) == "table"
+        and type(response.Cooldown) == "table"
+        and response.Cooldown.RequirementMet == true
+end
+getgenv().CuttayCyborgV3Gacha.Buy = function(self)
+    self.Remote = self.Remote or ReplicatedStorage.Modules.Net:FindFirstChild("RF/GachaNetworkRF")
+    if not self.Remote then return false end
+    if tick() - (tonumber(self.LastBuyAt) or -math.huge) < 5 then return false end
+    self.LastBuyAt = tick()
+    local ok = pcall(function()
+        self.Remote:InvokeServer({ Context = "Purchase", BoxName = "ZiolesGacha" })
+    end)
+    if not ok then self.LastBuyAt = -math.huge end
+    return ok
 end
 
 local bnnRaceStatusCache, bnnRaceStatusCheckedAt = nil, 0
@@ -2162,34 +2900,135 @@ function ChooseGearV4()
     end
 end
 
+getgenv().RaceUpgradeLogState = getgenv().RaceUpgradeLogState or { Message = "", At = 0 }
+
+function SetRaceUpgradeStatus(message, forceLog)
+    message = tostring(message or "Working...")
+    getgenv().RaceUpgradeStatus = message
+    if getgenv().Mode == "CuttayV4" then
+        getgenv().CuttayV4Phase = "GET_V3"
+        getgenv().CuttayV4Status = message
+    end
+    local state = getgenv().RaceUpgradeLogState
+    if forceLog or state.Message ~= message or tick() - (state.At or 0) >= 8 then
+        state.Message = message
+        state.At = tick()
+        print("[Race V2-V3] " .. message)
+    end
+end
+
+function GetBartiloProgress()
+    local result = ReplicatedStorage.Remotes.CommF_:InvokeServer("BartiloQuestProgress", "Bartilo")
+    if type(result) == "number" then return result end
+    if type(result) == "table" then
+        if result.DidPlates then return 3 end
+        if result.KilledSpring then return 2 end
+        if result.KilledBandits then return 1 end
+        return 0
+    end
+    return nil
+end
+
+function GetNextBartiloPlate()
+    local map = Workspace:FindFirstChild("Map")
+    local dressrosa = map and map:FindFirstChild("Dressrosa")
+    local plates = dressrosa and dressrosa:FindFirstChild("BartiloPlates")
+    if not plates then return nil end
+    for index = 1, 8 do
+        local plate = plates:FindFirstChild("Plate" .. index)
+        if plate and plate:IsA("BasePart") and plate.BrickColor == BrickColor.new("Sand yellow") then
+            return plate
+        end
+    end
+    return nil
+end
+
 function AutoQuestBarito()
-    local res = ReplicatedStorage.Remotes.CommF_:InvokeServer("BartiloQuestProgress")
-    if type(res) == "table" then
-        if not res.KilledBandits then
-            ReplicatedStorage.Remotes.CommF_:InvokeServer("StartQuest", "BartiloQuest", 1)
-            KillMonster("Swan Pirate", CFrame.new(932.624451, 156.106079, 1180.27466))
-        elseif not res.KilledSpring then
-            KillMonster("Jeremy", CFrame.new(2316.0397949219, 448.95474243164, 767.72882080078))
-        elseif not res.DidPlates then
-            local colosseumCode = {
-                CFrame.new(-1836.0, 11, 1714),
-                CFrame.new(-1850.49329, 13.1789551, 1750.89685),
-                CFrame.new(-1858.87305, 19.3777466, 1712.01807),
-                CFrame.new(-1803.94324, 16.5789185, 1750.89685),
-                CFrame.new(-1858.55835, 16.8604317, 1724.79541),
-                CFrame.new(-1869.54224, 15.987854, 1681.00659),
-                CFrame.new(-1800.0979, 16.4978027, 1684.52368),
-                CFrame.new(-1819.26343, 14.795166, 1717.90625),
-                CFrame.new(-1813.51843, 14.8604736, 1724.79541)
-            }
-            for _, cf in ipairs(colosseumCode) do
-                ToTarget(cf, true)
-                task.wait(0.5)
+    local progress = GetBartiloProgress()
+    if progress == nil then
+        SetRaceUpgradeStatus("Bartilo: waiting for quest progress", true)
+        return false
+    end
+    if progress >= 3 then
+        SetRaceUpgradeStatus("Bartilo completed")
+        return true
+    end
+
+    if progress == 0 then
+        local mainGui = localPlayer.PlayerGui:FindFirstChild("Main")
+        local quest = mainGui and mainGui:FindFirstChild("Quest")
+        local titleObject = quest and quest:FindFirstChild("Container")
+            and quest.Container:FindFirstChild("QuestTitle")
+            and quest.Container.QuestTitle:FindFirstChild("Title")
+        local title = titleObject and tostring(titleObject.Text) or ""
+        local hasQuest = quest and quest.Visible and title:find("Swan Pirates") and title:find("50")
+        if not hasQuest then
+            SetRaceUpgradeStatus("Bartilo 0/3: starting Swan Pirate quest")
+            local questNpc = CFrame.new(-456.28952, 73.0200958, 299.895966)
+            if localPlayer:DistanceFromCharacter(questNpc.Position) > 8 then
+                ToTarget(questNpc)
+            else
+                ReplicatedStorage.Remotes.CommF_:InvokeServer("StartQuest", "BartiloQuest", 1)
+            end
+            return false
+        end
+
+        SetRaceUpgradeStatus("Bartilo 0/3: defeating 50 Swan Pirates")
+        local mob = DetectMob("Swan Pirate")
+        if mob then
+            SizePart(mob)
+            BringMob(mob)
+            UsedualFlock()
+            ClickM1(mob)
+            local offset = Settings["Select Weapon"] == "Blox Fruit"
+                and CFrame.new(-7, 20, 0) or CFrame.new(7, 20, 0)
+            TweenManager.FollowMob(mob, offset)
+        else
+            local spawnPart = DetectPartSpawnMob("Swan Pirate", true)
+            if spawnPart then
+                ToTarget(spawnPart.CFrame * CFrame.new(0, 60, 0))
+            else
+                DeleteIgnoredMobSpawn()
+                ToTarget(CFrame.new(932.624451, 156.106079, 1180.27466))
             end
         end
-    else
-        ReplicatedStorage.Remotes.CommF_:InvokeServer("BartiloQuestProgress")
+        return false
     end
+
+    if progress == 1 then
+        SetRaceUpgradeStatus("Bartilo 1/3: defeating Jeremy")
+        local boss = CheckNameBoss("Jeremy")
+        if boss and boss.Parent == Workspace.Enemies then
+            SizePart(boss)
+            UsedualFlock()
+            ClickM1(boss)
+            local offset = Settings["Select Weapon"] == "Blox Fruit"
+                and CFrame.new(-7, 20, 0) or CFrame.new(7, 20, 0)
+            TweenManager.FollowMob(boss, offset)
+        else
+            ToTarget(CFrame.new(2316.0397949219, 448.95474243164, 767.72882080078))
+        end
+        return false
+    end
+
+    SetRaceUpgradeStatus("Bartilo 2/3: completing Colosseum plates")
+    local plate = GetNextBartiloPlate()
+    if not plate then return false end
+    local hrp = localPlayer.Character and localPlayer.Character:FindFirstChild("HumanoidRootPart")
+    if not hrp then return false end
+    if (hrp.Position - Vector3.new(-1835.65, 10.4325, 1679.75)).Magnitude > 100 then
+        ToTarget(CFrame.new(-1835.65, 10.4325, 1679.75))
+    else
+        hrp.CFrame = plate.CFrame * CFrame.new(0, 3, 0)
+        if firetouchinterest then
+            pcall(function()
+                firetouchinterest(plate, hrp, 0)
+                task.wait()
+                firetouchinterest(plate, hrp, 1)
+            end)
+        end
+    end
+    return false
 end
 
 function CheckMoon()
@@ -2278,34 +3117,69 @@ end
 function AutoMinkV2()
 	local part2 = GetNearestChest()
 	if part2 then
-		local npcNames
+		local startedAt = tick()
+		local lastRouteAt = 0
+		local passedChest = false
+		local travelDirection
+		local chestPosition = part2.Position
 		repeat
 			task.wait()
-			if (localPlayer.Character.HumanoidRootPart.Position - part2.Position).Magnitude <= 5 then
-				if not npcNames then
-					npcNames = (tick())
-				elseif tick() - npcNames >= 5 then
-					Instance.new("IntValue", part2).Name = "Ignored"
-					wait(0.5)
+			local root = localPlayer.Character and localPlayer.Character:FindFirstChild("HumanoidRootPart")
+			if root then
+				local delta = chestPosition - root.Position
+				local distance = delta.Magnitude
+				if travelDirection
+					and (root.Position - chestPosition):Dot(travelDirection) >= 0
+				then
+					passedChest = true
+					-- Stop on the exact frame the root has crossed the chest plane.
+					-- The next route is allowed to start immediately below.
+					TweenManager.CancelChestTweenOnly()
 				end
-				VirtualInputManager:SendKeyEvent(true, "Space", false, game)
-				wait()
-				VirtualInputManager:SendKeyEvent(false, "Space", false, game)
-				TweenManager.CancelCurrent()
+
+				-- Route through and slightly beyond the touch volume. Retarget only
+				-- when no chest tween is running, never every render frame.
+				if not passedChest and not TweenManager.IsChestTweenPlaying()
+					and tick() - lastRouteAt >= 0.1
+				then
+					local direction = distance > 0.01 and delta.Unit or root.CFrame.LookVector
+					travelDirection = direction
+					local passPosition = chestPosition + direction * 3.5
+					local passCFrame = CFrame.new(passPosition) * (root.CFrame - root.Position)
+					TweenManager.TweenChest(passCFrame)
+					lastRouteAt = tick()
+				end
 			end
-			ToTarget(part2.CFrame, true)
 		until not part2
-			or not part2.Parent
 			or not Settings["Auto Upgrade Race V2-V3"]
-			or (part2:GetAttribute("IsDisabled"))
 			or (part2:FindFirstChild("Ignored"))
-			or not part2:FindFirstChild("TouchInterest")
+			or passedChest
+			or tick() - startedAt >= 15
+
+		local collectedChest = passedChest or not part2 or not part2.Parent
+			or part2:GetAttribute("IsDisabled") or not part2:FindFirstChild("TouchInterest")
+		if part2 and part2.Parent and not part2:FindFirstChild("Ignored")
+			and (collectedChest or tick() - startedAt >= 15)
+		then
+			Instance.new("IntValue", part2).Name = "Ignored"
+		end
+		if collectedChest and Settings["Auto Upgrade Race V2-V3"] then
+			TweenManager.CancelChestTweenOnly()
+			-- Resolve the next chest locally. Do not insert a quest-remote round trip
+			-- here: that network wait was visible as a pause between two routes.
+			if GetNearestChest() then
+				return AutoMinkV2()
+			end
+		end
 	else
 		local value7 = PathFindChest()
 		if value7 then
-			ToTarget(value7.Part.CFrame)
-			if localPlayer:DistanceFromCharacter(value7.Part.Position) <= 100 or (GetNearestChest()) then
-				Instance.new("IntValue", value7).Name = "Ignored"
+			local root = localPlayer.Character and localPlayer.Character:FindFirstChild("HumanoidRootPart")
+			if root and value7.Part then
+				local delta = value7.Part.Position - root.Position
+				local direction = delta.Magnitude > 0.01 and delta.Unit or root.CFrame.LookVector
+				TweenManager.TweenChest(CFrame.new(value7.Part.Position + direction * 3.5)
+					* (root.CFrame - root.Position))
 			end
 		else
 			if Workspace:FindFirstChild("_WorldOrigin") and Workspace._WorldOrigin:FindFirstChild("PlayerSpawns") and Workspace._WorldOrigin.PlayerSpawns:FindFirstChild("Pirates") then
@@ -2317,27 +3191,52 @@ function AutoMinkV2()
 			end
 		end
 	end
+	TweenManager.ReleaseChestWhenIdle()
 end
 
 function DetectSeabeast()
-	if not Workspace:FindFirstChild("SeaBeasts") then return false end
-	local iterator2, state2, initialKey2 = next, Workspace.SeaBeasts:GetChildren()
-	for unusedIndex, value7 in iterator2, state2, initialKey2 do
-		if value7.Name == "SeaBeast1" and value7:FindFirstChild("HealthBBG") then
-			local health, health2 =
-				value7.HealthBBG.Frame.TextLabel.Text:gsub("/%d+,%d+", ""), value7.HealthBBG.Frame.TextLabel.Text
-			local formattedHealth = string.find(health, ",") and (health2:gsub("%d+,%d+/", "")) or (health2:gsub("%d+/", ""))
-			if tonumber((formattedHealth:gsub(",", ""))) >= 90000 then
-				return value7
-			end
-		end
-	end
-	return false
+    local folder = Workspace:FindFirstChild("SeaBeasts")
+    local nearest, distance = nil, math.huge
+    for _, beast in ipairs(folder and folder:GetChildren() or {}) do
+        if beast.Name:lower():find("seabeast", 1, true) and IsSeaBeastAlive(beast) then
+            local _, maximum = SeaBeastHealth(beast)
+            -- Preserve BNN's summoned-beast exclusion when max HP is available.
+            if not maximum or maximum >= 90000 then
+                local d = localPlayer:DistanceFromCharacter(beast.HumanoidRootPart.Position)
+                if d < distance then nearest, distance = beast, d end
+            end
+        end
+    end
+    return nearest
+end
+
+function EnsureSharkmanKarate()
+    if DetectItemPlr("Sharkman Karate") then return true end
+    StopSeaBeastCombat()
+    local teacher = DetectNpc("Sharkman Teacher")
+    SetRaceUpgradeStatus("Sea Beast prerequisite: buying Sharkman Karate")
+    if not teacher then
+        SetRaceUpgradeStatus("Waiting for Sharkman Teacher to load")
+        return false
+    end
+    local root = teacher.HumanoidRootPart
+    if localPlayer:DistanceFromCharacter(root.Position) >= 8 then
+        ToTarget(root.CFrame * CFrame.new(0, 4, 4), false, true)
+    elseif tick() - (getgenv().SharkmanBuyLastAt or 0) >= 2 then
+        getgenv().SharkmanBuyLastAt = tick()
+        local result = ReplicatedStorage.Remotes.CommF_:InvokeServer("BuySharkmanKarate")
+        if not DetectItemPlr("Sharkman Karate") then
+            SetRaceUpgradeStatus("Sharkman Karate purchase pending: " .. tostring(result), true)
+        end
+    end
+    return DetectItemPlr("Sharkman Karate")
 end
 
 function AutoFishV2()
+    if not EnsureSharkmanKarate() then return end
 	local humanoid4, value7 = DetectSeabeast(), CheckBoat()
 	if not humanoid4 then
+        StopSeaBeastCombat()
 		if not value7 then
 			local targetCFrame2 = CFrame.new(-11.94833755493164, 10.293913841247559, 2957.010498046875)
 			if localPlayer:DistanceFromCharacter(targetCFrame2.Position) > 8 then
@@ -2354,20 +3253,19 @@ function AutoFishV2()
 			end
 		end
 	else
+		getgenv().SeaBeastCombatTarget = humanoid4
+		_G.SHOULDSPAMSKILLS = true
 		repeat
 			task.wait()
 			TeleportSeaEvents(humanoid4)
 			local rootPart7 = humanoid4:FindFirstChild("HumanoidRootPart")
 			if rootPart7 then
-				getgenv().AimPos = CFrame.new(rootPart7.Position.X, 40, rootPart7.Position.Z)
-				if localPlayer:DistanceFromCharacter(rootPart7.Position) < 400 then
-					AutoAllSkill()
-				end
+				local predicted = rootPart7.Position + rootPart7.AssemblyLinearVelocity * 0.15
+				getgenv().AimPos = CFrame.new(predicted)
 			end
-		until not humanoid4
-			or not humanoid4.Parent
-			or (humanoid4:FindFirstChild("Health") and humanoid4.Health.Value <= 0)
+		until not IsSeaBeastAlive(humanoid4)
 			or not Settings["Auto Upgrade Race V2-V3"]
+        StopSeaBeastCombat()
 	end
 end
 
@@ -2392,10 +3290,12 @@ function DetectPlayerAngel()
 		if
 			player ~= localPlayer
 			and player:FindFirstChild("Data") and player.Data:FindFirstChild("Race") and player.Data.Race.Value == "Skypiea"
+			and Workspace:FindFirstChild("Characters") and Workspace.Characters:FindFirstChild(player.Name)
 			and not table.find(items16, player.Name)
 			and player.Character and player.Character:FindFirstChild("Humanoid")
 			and player.Character.Humanoid.Health > 0
 			and player.Character:FindFirstChild("HumanoidRootPart")
+			and not player.Character:FindFirstChildOfClass("ForceField")
 		then
 			return player
 		end
@@ -2410,19 +3310,21 @@ function DetectPlayerGhoul()
 			and player.Character and player.Character:FindFirstChild("Humanoid")
 			and player.Character.Humanoid.Health > 0
 			and player.Character:FindFirstChild("HumanoidRootPart")
+			and not player.Character:FindFirstChildOfClass("ForceField")
+			and not CheckSafezone(player.Character)
 		then
 			return player
 		end
 	end
 end
 
-function CheckSafezone(player)
+function CheckSafezone(player, regardlessOfHealth)
 	if not Workspace:FindFirstChild("_WorldOrigin") or not Workspace._WorldOrigin:FindFirstChild("SafeZones") then return false end
 	for unusedIndex, child in pairs(Workspace._WorldOrigin.SafeZones:GetChildren()) do
 		if child:IsA("Part") and player and player:FindFirstChild("HumanoidRootPart") and player:FindFirstChild("Humanoid") then
 			if
 				(child.Position - player.HumanoidRootPart.Position).magnitude <= 400
-				and player.Humanoid.Health / player.Humanoid.MaxHealth >= 0.9
+					and (regardlessOfHealth or player.Humanoid.Health / player.Humanoid.MaxHealth >= 0.9)
 			then
 				return true
 			end
@@ -2435,7 +3337,7 @@ function CheckPlayercantAttack(player)
 	if not localPlayer.PlayerGui:FindFirstChild("Notifications") then return false end
 	for key, player2 in pairs(localPlayer.PlayerGui.Notifications:GetDescendants()) do
 		if player2:IsA("TextLabel") then
-			if string.find(player2.Text, "attack") and not player2:FindFirstChild(player.Name) then
+			if (string.find(string.lower(player2.Text), "can't attack", 1, true) or string.find(string.lower(player2.Text), "cannot attack", 1, true)) and not player2:FindFirstChild(player.Name) then
 				key = Instance.new("TextBox")
 				key.Parent = player2.Parent
 				key.Name = player.Name
@@ -2446,7 +3348,7 @@ function CheckPlayercantAttack(player)
 	end
 end
 
-function UpgradeRaceV2AndV3()
+function UpgradeRaceV2AndV3Legacy()
 	local raceStage = CheckRace()
 	if raceStage == " V3" or raceStage == " V4" then
 		uiLibrary.CreateNoti({ Title = "Skider Hub V4", Desc = "Done V3", ShowTime = 5 })
@@ -2480,10 +3382,10 @@ function UpgradeRaceV2AndV3()
 						SizePart(swan)
 						BringMob(swan)
 						UsedualFlock()
-						ClickM1(swan)
+						AttackFlower3Cluster(swan)
 						local offset = Settings["Select Weapon"] == "Blox Fruit"
 							and CFrame.new(-7, 20, 0) or CFrame.new(7, 20, 0)
-						ToTarget(swan.HumanoidRootPart.CFrame * offset)
+						TweenManager.FollowMob(swan, offset)
 					until not IsMobAlive(swan)
 						or DetectItemPlr("Flower 3")
 						or not Settings["Auto Upgrade Race V2-V3"]
@@ -2533,7 +3435,7 @@ function UpgradeRaceV2AndV3()
 					ClickM1(boss)
 					local offset = Settings["Select Weapon"] == "Blox Fruit"
 						and CFrame.new(-7, 20, 0) or CFrame.new(7, 20, 0)
-					ToTarget(boss.HumanoidRootPart.CFrame * offset)
+					TweenManager.FollowMob(boss, offset)
 				until not IsMobAlive(boss) or not Settings["Auto Upgrade Race V2-V3"]
 				if not table.find(BlBossHuman, bossName) then table.insert(BlBossHuman, bossName) end
 			else
@@ -2635,6 +3537,490 @@ function UpgradeRaceV2AndV3()
 	end
 end
 
+-- Complete BNN V2-V3 engine. This definition intentionally replaces the older
+-- partial port above while keeping its shared helpers and combat modules.
+do
+local skillMouse
+pcall(function() skillMouse = require(ReplicatedStorage.Mouse) end)
+local ghoulWeapons, ghoulSkillAt = {"Melee", "Sword", "Gun", "Blox Fruit"}, -math.huge
+function UpdateGhoulV3Aim(root)
+    if not root or not root.Parent then return end
+    local lead = root.AssemblyLinearVelocity * 0.12
+    if lead.Magnitude > 12 then lead = lead.Unit * 12 end
+    local aim = CFrame.new(root.Position + lead)
+    getgenv().AimPos = aim
+    getgenv().GhoulV3SkillAim = aim
+    if skillMouse then skillMouse.Hit = aim; skillMouse.Target = root end
+    return aim
+end
+function GhoulV3UseSkill(root, runtime)
+    if runtime and (not runtime.Active or runtime.Paused) then return end
+    if tick() - ghoulSkillAt < 0.5 then return end
+    local character = localPlayer.Character
+    local main = localPlayer.PlayerGui:FindFirstChild("Main")
+    local skills = main and main:FindFirstChild("Skills")
+    if not character or not skills or not root or not root.Parent then return end
+    for _, category in ipairs(ghoulWeapons) do
+        local name = NameWeapon(category)
+        local tool = name and (character:FindFirstChild(name) or localPlayer.Backpack:FindFirstChild(name))
+        if tool and tool:IsA("Tool") then
+            if not skills:FindFirstChild(name) or CheckCDSkill(name, true, Settings["Select Skills " .. category]) then
+                if not character:FindFirstChild(name) then
+                    EquipTool(name, false, true)
+                    task.wait(0.05) -- Confirm equip/UI below instead of imposing a long fixed delay.
+                end
+                for _ = 1, 12 do
+                    if localPlayer.Character ~= character or not root.Parent or (runtime and (not runtime.Active or runtime.Paused)) then return end
+                    if character:FindFirstChild(name) and skills:FindFirstChild(name) then break end
+                    task.wait(0.05)
+                end
+                if localPlayer.Character ~= character or not character:FindFirstChild(name) or not root.Parent or (runtime and (not runtime.Active or runtime.Paused)) then return end
+                local skill = CheckCDSkill(name, true, Settings["Select Skills " .. category])
+                if not skill then continue end
+                local key = Enum.KeyCode[skill.Name]
+                if not key then continue end
+                UpdateGhoulV3Aim(root)
+                ghoulSkillAt = tick()
+                local ok, err = pcall(function()
+                    VirtualInputManager:SendKeyEvent(true, key, false, game)
+                    if runtime then runtime.FirstCastAt = runtime.FirstCastAt or tick() end
+                    local hold = Settings["Use skill fast dont hold"] and 0.05
+                        or math.clamp(tonumber(Settings["Skill " .. skill.Name .. " " .. category]) or 0.5, 0.05, 2)
+                    local untilAt = tick() + hold
+                    repeat task.wait(0.05)
+                    until tick() >= untilAt or not root.Parent or localPlayer.Character ~= character or (runtime and (not runtime.Active or runtime.Paused))
+                end)
+                local released, releaseErr = pcall(function()
+                    VirtualInputManager:SendKeyEvent(false, key, false, game)
+                end)
+                if not ok or not released then warn("[Race V3 Skill] " .. name .. ": " .. tostring(not ok and err or releaseErr)) end
+                return
+            end
+        end
+    end
+end
+-- BNN's RemoteEvent aim, restricted to Ghoul V3 skill combat only.
+if not getgenv().SkiderGhoulSkillAimHook then
+    local ok, err = pcall(function()
+        local old
+        local callback = newcclosure(function(self, ...)
+            local args = {...}
+            if getgenv().GhoulV3NoAutoClick and getnamecallmethod() == "FireServer"
+                and self.Name == "RemoteEvent" and #args == 1 then
+                local root = getgenv().GhoulV3AimRoot
+                local aim = UpdateGhoulV3Aim(root)
+                if aim then
+                    if typeof(args[1]) == "Vector3" then args[1] = aim.Position
+                    elseif typeof(args[1]) == "CFrame" then args[1] = aim end
+                end
+            end
+            return old(self, unpack(args))
+        end)
+        if hookmetamethod then old = hookmetamethod(game, "__namecall", callback)
+        else
+            local mt = getrawmetatable(game)
+            old = mt.__namecall
+            setreadonly(mt, false); mt.__namecall = callback; setreadonly(mt, true)
+        end
+    end)
+    if ok then getgenv().SkiderGhoulSkillAimHook = true
+    else warn("[Ghoul V3] Skill aim hook unavailable: " .. tostring(err)) end
+end
+end
+
+function RaceV3Dash(character, side, state)
+    local energy = character:FindFirstChild("Energy")
+    local maximum = energy and energy:FindFirstChild("MaxValue")
+    local maxValue = energy and tonumber(maximum and maximum.Value or energy:GetAttribute("MaxValue"))
+    local value = energy and tonumber(energy.Value)
+    if not value or not maxValue or maxValue <= 0 then return end
+    local ratio = value / maxValue
+    if value <= 0 then state.Slow = true
+    elseif ratio >= 0.7 then state.Slow = false end
+    if tick() - state.At < (state.Slow and 3 or 0.1) then return end
+    state.At = tick()
+    local direction = side > 0 and Enum.KeyCode.D or Enum.KeyCode.A
+    pcall(function()
+        VirtualInputManager:SendKeyEvent(true, direction, false, game)
+        VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.Q, false, game)
+        task.wait(0.03)
+    end)
+    pcall(function() VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.Q, false, game) end)
+    pcall(function() VirtualInputManager:SendKeyEvent(false, direction, false, game) end)
+end
+
+function RunRaceV3PlayerKill(target, label, blacklist)
+    if not target or target == localPlayer then return false end
+    local previousSuppression = getgenv().GhoulV3NoAutoClick
+    local skillRuntime = { Active = true, Busy = false }
+    getgenv().GhoulV3NoAutoClick = true -- Skill-only player combat for both Ghoul and Skypiea V3.
+    local ok, result = pcall(function()
+    TweenManager.CancelCurrent() -- Player positioning must not fight an earlier mob/chest tween.
+    local started, lastDamage, lastHealth, blockedSince = tick(), nil, nil, nil
+    local combatCharacter, deniedUntil, skipReason, targetDied = target.Character, 0, nil, false
+    local orbitIndex, orbitAt, dash = 1, tick(), { At = -math.huge, Slow = false }
+    local orbitOffsets = { Vector3.new(6, 3, 0), Vector3.new(0, 3, -6), Vector3.new(-6, 3, 0), Vector3.new(0, 3, 6) }
+    SetRaceUpgradeStatus(label .. ": attacking " .. target.Name)
+    repeat
+        task.wait(0.1)
+        local character = target.Character
+        local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+        local root = character and character:FindFirstChild("HumanoidRootPart")
+        if humanoid and humanoid.Health <= 0 then targetDied, skipReason = true, "dead"; break end
+        if character ~= combatCharacter or not character or not humanoid or not root then
+            skipReason = "respawned/unavailable"; break
+        end
+        local myRoot = localPlayer.Character and localPlayer.Character:FindFirstChild("HumanoidRootPart")
+        local myHumanoid = localPlayer.Character and localPlayer.Character:FindFirstChildOfClass("Humanoid")
+        if not myRoot or not myHumanoid or myHumanoid.Health <= 0 then break end
+        local targetInShip = (root.Position - Vector3.new(920.478, 154.901, 32838.965)).Magnitude <= 3000
+        local inShip = (myRoot.Position - Vector3.new(920.478, 154.901, 32838.965)).Magnitude <= 3000
+        if targetInShip ~= inShip then
+            skillRuntime.Paused = true
+            local arrived = targetInShip and EnterCursedShipForGhoul() or (not targetInShip and ExitCursedShipForGhoul())
+            if not arrived then
+                SetRaceUpgradeStatus(label .. ": " .. (targetInShip and "entering " or "exiting ") .. "Cursed Ship to follow " .. target.Name)
+                started, lastDamage, lastHealth, blockedSince = tick(), nil, nil, nil
+                deniedUntil, skillRuntime.FirstCastAt = 0, nil
+                continue -- Use the portal first; never tween directly across ship interiors.
+            end
+        end
+        local recoveryGoal, recovering = TweenManager.LowHealthGoal(root.CFrame * CFrame.new(0, 0, 3))
+        if recovering then
+            skillRuntime.Paused = true
+            SetRaceUpgradeStatus(label .. ": recovering above " .. target.Name .. " | HP " .. math.floor(myHumanoid.Health / myHumanoid.MaxHealth * 100) .. "%")
+            ToTarget(recoveryGoal, false, true)
+            started, lastDamage, lastHealth, blockedSince = tick(), nil, nil, nil
+            deniedUntil, skillRuntime.FirstCastAt = 0, nil
+            continue
+        end
+        skillRuntime.Paused = false
+        local damaged = lastHealth and humanoid.Health < lastHealth
+        if damaged then lastDamage, blockedSince, deniedUntil = tick(), nil, 0 end
+        lastHealth = humanoid.Health
+        local near = localPlayer:DistanceFromCharacter(root.Position) < 50
+        -- Notifications are consumed once: retain the denial briefly instead of resetting every frame.
+        if near and skillRuntime.FirstCastAt and CheckPlayercantAttack(character) and not damaged then deniedUntil = tick() + 3 end
+        local blocked = character:FindFirstChildOfClass("ForceField") or tick() < deniedUntil
+        blockedSince = blocked and (blockedSince or tick()) or nil
+        if near and skillRuntime.FirstCastAt and not damaged
+            and tick() - (lastDamage or skillRuntime.FirstCastAt) >= 6 and CheckSafezone(character, true) then
+            skipReason = "safe zone (no damage)"; break
+        end
+        if tick() - getgenv().RaceUpgradeLogState.At >= 8 then
+            SetRaceUpgradeStatus(label .. ": " .. (localPlayer:DistanceFromCharacter(root.Position) < 50 and "attacking " or "chasing ") .. target.Name .. " | HP " .. math.ceil(humanoid.Health))
+        end
+        if blockedSince and tick() - blockedSince >= 1.5 then skipReason = "protected/PvP unavailable"; break end
+
+        pcall(function()
+            local main = localPlayer.PlayerGui:FindFirstChild("Main")
+            local bottom = main and main:FindFirstChild("BottomHUDList")
+            local disabled = bottom and bottom:FindFirstChild("PvpDisabled")
+            if disabled and disabled.Visible then
+                ReplicatedStorage.Remotes.CommF_:InvokeServer("EnablePvp")
+            end
+        end)
+
+        if tick() - orbitAt >= 0.35 then orbitIndex, orbitAt = orbitIndex % 4 + 1, tick() end
+        getgenv().GhoulV3AimRoot = root
+        UpdateGhoulV3Aim(root)
+        local distance = (myRoot.Position - root.Position).Magnitude
+        skillRuntime.Paused = not not blocked
+        if distance <= 45 and not blocked then
+            if getgenv().CuttayTweenNoclipActive then TweenManager.CancelCurrent() end
+            myHumanoid:Move(Vector3.zero, false)
+            local position = root.Position + orbitOffsets[orbitIndex]
+            myRoot.CFrame = CFrame.new(position, root.Position)
+            myRoot.AssemblyLinearVelocity = Vector3.zero
+            myRoot.AssemblyAngularVelocity = Vector3.zero
+            distance = (position - root.Position).Magnitude
+        else
+            myHumanoid:Move(Vector3.zero, false)
+            local goal = root.CFrame * CFrame.new(0, 0, 7)
+            ToTarget(CFrame.new(goal.Position, root.Position), false, true)
+        end
+        if distance < 50 and not blocked then
+            lastDamage = lastDamage or tick()
+            RaceV3Dash(localPlayer.Character, orbitIndex <= 2 and 1 or -1, dash)
+            if not skillRuntime.Busy then
+                skillRuntime.Busy = true
+                task.spawn(function()
+                    local skillOk, skillErr = pcall(GhoulV3UseSkill, root, skillRuntime)
+                    skillRuntime.Busy = false
+                    if not skillOk then warn("[Race V3 Skill] " .. tostring(skillErr)) end
+                end)
+            end
+        end
+    until tick() - (lastDamage or started) >= 90
+        or not Settings["Auto Upgrade Race V2-V3"]
+        or not target.Parent
+        or not target.Character
+
+    local character = target.Character
+    local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+    targetDied = targetDied or (humanoid ~= nil and humanoid.Health <= 0)
+    skipReason = skipReason or (targetDied and "dead") or (not character and "unavailable")
+        or (tick() - (lastDamage or started) >= 90 and "no damage timeout")
+    if skipReason then SetRaceUpgradeStatus(label .. ": skip " .. target.Name .. " | " .. skipReason) end
+    if skipReason and blacklist and not table.find(blacklist, target.Name) then
+        table.insert(blacklist, target.Name)
+    end
+    return targetDied
+    end)
+    skillRuntime.Active = false
+    pcall(function() localPlayer.Character:FindFirstChildOfClass("Humanoid"):Move(Vector3.zero, false) end)
+    getgenv().GhoulV3NoAutoClick = previousSuppression
+    getgenv().GhoulV3AimRoot = nil
+    getgenv().GhoulV3SkillAim = nil
+    getgenv().AimPos = nil
+    TweenManager.CancelCurrent()
+    if not ok then warn("[Race V2-V3] " .. label .. ": " .. tostring(result)); return false end
+    return result
+end
+
+local humanV3WaitBoss
+local humanV3WaitSince = 0
+local HUMAN_V3_BOSS_SPAWNS = {
+    Jeremy = CFrame.new(2316.0397949219, 448.95474243164, 767.72882080078),
+    Diamond = CFrame.new(-1713.5589599609375, 198.99554443359375, -104.31584167480469),
+    Orbitus = CFrame.new(-2148.7568359375, 73.27831268310547, -4304.4130859375),
+    Fajita = CFrame.new(-2148.7568359375, 73.27831268310547, -4304.4130859375),
+}
+
+local function ResetHumanV3BossWait()
+    humanV3WaitBoss = nil
+    humanV3WaitSince = 0
+end
+
+function UpgradeRaceV2AndV3()
+    local raceStage = CheckRace()
+    local race = tostring(localPlayer.Data.Race.Value)
+
+    if raceStage == " V3" or raceStage == " V4" then
+        ResetHumanV3BossWait()
+        SetRaceUpgradeStatus(race .. " already has V3/V4", true)
+        return true
+    end
+    if not GoToSea(getgenv().CheckPlaceId2) then
+        SetRaceUpgradeStatus("Traveling to Sea 2 for race upgrade")
+        return false
+    end
+
+    if raceStage == " V1" then
+        if tonumber(localPlayer.Data.Beli.Value) < 500000 then
+            SetRaceUpgradeStatus("Need 500,000 Beli for Race V2", true)
+            return false
+        end
+
+        local alchemistStep = ReplicatedStorage.Remotes.CommF_:InvokeServer("Alchemist", "1")
+        if alchemistStep == -2 then
+            SetRaceUpgradeStatus("Race V2 completed")
+            return true
+        elseif alchemistStep == 0 then
+            SetRaceUpgradeStatus("Race V2: starting Alchemist flower quest")
+            ReplicatedStorage.Remotes.CommF_:InvokeServer("Alchemist", "2")
+            return false
+        elseif alchemistStep == 1 then
+            if not DetectItemPlr("Flower 1") then
+                SetRaceUpgradeStatus("Race V2: collecting Flower 1 (Red)")
+                local flower = Workspace:FindFirstChild("Flower1")
+                if flower then ToTarget(flower.CFrame) else SetRaceUpgradeStatus("Race V2: Flower 1 not spawned / waiting daytime", true) end
+            elseif not DetectItemPlr("Flower 2") then
+                SetRaceUpgradeStatus("Race V2: collecting Flower 2 (Blue)")
+                local flower = Workspace:FindFirstChild("Flower2")
+                if flower then ToTarget(flower.CFrame) else SetRaceUpgradeStatus("Race V2: Flower 2 not spawned / waiting night", true) end
+            elseif not DetectItemPlr("Flower 3") then
+                local swan = DetectMob("Swan Pirate")
+                if not swan then
+                    local mobName = "Swan Pirate"
+                    if typeof(mobName) == "table" then
+                        if #TableMobSpawn >= 11 then
+                            TableMobSpawn = {}
+                            return
+                        end
+                        local spawnPart = DetectPartSpawnMob(DetectNameTablePart(mobName))
+                        if spawnPart then
+                            table.insert(TableMobSpawn, DetectNameTablePart(mobName))
+                            repeat
+                                wait()
+                                ToTarget(spawnPart.CFrame * CFrame.new(0, 60, 0))
+                            until (spawnPart.Position - localPlayer.Character.HumanoidRootPart.Position).Magnitude <= 100
+                                or DetectMob(mobName)
+                                or not Settings["Auto Upgrade Race V2-V3"]
+                            wait(1)
+                        end
+                    else
+                        local spawnPart = DetectPartSpawnMob(mobName, true)
+                        if spawnPart then
+                            Instance.new("IntValue", spawnPart).Name = "Ignored"
+                            repeat
+                                wait()
+                                ToTarget(spawnPart.CFrame * CFrame.new(0, 60, 0))
+                            until (spawnPart.Position - localPlayer.Character.HumanoidRootPart.Position).Magnitude <= 100
+                                or DetectMob(mobName)
+                                or not Settings["Auto Upgrade Race V2-V3"]
+                            wait(1)
+                        else
+                            DeleteIgnoredMobSpawn()
+                        end
+                    end
+                else
+                    repeat
+                        task.wait()
+                        SizePart(swan)
+                        BringMob(swan)
+                        UsedualFlock()
+                        AttackFlower3Cluster(swan)
+                        if Settings["Select Weapon"] == "Blox Fruit" then
+                            TweenManager.FollowMob(swan, CFrame.new(-7, 20, 0))
+                        else
+                            TweenManager.FollowMob(swan, CFrame.new(7, 20, 0))
+                        end
+                    until not IsMobAlive(swan) or DetectItemPlr("Flower 3") or not Settings["Auto Upgrade Race V2-V3"]
+                end
+            end
+            return false
+        elseif alchemistStep == 2 then
+            SetRaceUpgradeStatus("Race V2: returning flowers to Alchemist")
+            local npcPosition = CFrame.new(-2777.6001, 72.9661407, -3571.42285)
+            if localPlayer:DistanceFromCharacter(npcPosition.Position) > 8 then
+                ToTarget(npcPosition)
+            else
+                ReplicatedStorage.Remotes.CommF_:InvokeServer("Alchemist", "3")
+            end
+            return false
+        end
+
+        SetRaceUpgradeStatus("Race V2 prerequisite: Bartilo quest")
+        AutoQuestBarito()
+        return false
+    end
+
+    if tonumber(localPlayer.Data.Beli.Value) < 2000000 then
+        SetRaceUpgradeStatus("Need 2,000,000 Beli for Race V3", true)
+        return false
+    end
+
+    local aroweStep = ReplicatedStorage.Remotes.CommF_:InvokeServer("Wenlocktoad", "1")
+    if aroweStep == -2 then
+        SetRaceUpgradeStatus(race .. " V3 completed", true)
+        return true
+    elseif aroweStep == -1 then
+        SetRaceUpgradeStatus("Need 2,000,000 Beli for Race V3", true)
+        return false
+    elseif aroweStep == 0 then
+        SetRaceUpgradeStatus(race .. " V3: accepting Arowe quest")
+        ReplicatedStorage.Remotes.CommF_:InvokeServer("Wenlocktoad", "2")
+        return false
+    elseif aroweStep == 2 then
+        SetRaceUpgradeStatus(race .. " V3: purchasing upgrade")
+        ReplicatedStorage.Remotes.CommF_:InvokeServer("Wenlocktoad", "3")
+        return false
+    end
+
+    if race == "Human" then
+        local bossName = not table.find(BlBossHuman, "Jeremy") and "Jeremy"
+            or not table.find(BlBossHuman, "Orbitus") and "Orbitus"
+            or not table.find(BlBossHuman, "Diamond") and "Diamond"
+        if not bossName then
+            table.clear(BlBossHuman)
+            bossName = "Jeremy"
+        end
+        SetRaceUpgradeStatus("Human V3: defeating " .. bossName)
+        local boss = FindLiveBoss(bossName)
+        -- Some game versions still expose Fajita for the Orbitus objective.
+        if not boss and bossName == "Orbitus" then boss = FindLiveBoss("Fajita") end
+        if boss then
+            ResetHumanV3BossWait()
+            repeat
+                task.wait()
+                SizePart(boss)
+                UsedualFlock()
+                ClickM1(boss)
+                local offset = Settings["Select Weapon"] == "Blox Fruit"
+                    and CFrame.new(-7, 20, 0) or CFrame.new(7, 20, 0)
+                TweenManager.FollowMob(boss, offset)
+            until not IsMobAlive(boss) or not Settings["Auto Upgrade Race V2-V3"]
+            if not table.find(BlBossHuman, bossName) then table.insert(BlBossHuman, bossName) end
+        else
+            if humanV3WaitBoss ~= bossName then
+                humanV3WaitBoss = bossName
+                humanV3WaitSince = tick()
+            end
+
+            local template = FindBossTemplate(bossName)
+            if not template and bossName == "Orbitus" then template = FindBossTemplate("Fajita") end
+            local spawnCF = template and template.HumanoidRootPart.CFrame or HUMAN_V3_BOSS_SPAWNS[bossName]
+            if spawnCF then ToTarget(spawnCF * CFrame.new(0, 20, 0)) end
+
+            local waited = tick() - humanV3WaitSince
+            SetRaceUpgradeStatus(
+                ("Human V3: waiting for %s at spawn (%ds)"):format(bossName, math.floor(waited))
+            )
+
+            -- Jeremy/Diamond/Orbitus should not keep this worker idle forever.
+            -- Give the current server a full spawn window, then move to another.
+            if waited >= 18 * 60 then
+                ResetHumanV3BossWait()
+                SetRaceUpgradeStatus("Human V3: boss spawn timed out, changing server", true)
+                HopServer()
+                task.wait(5)
+            end
+        end
+    elseif race == "Mink" then
+        SetRaceUpgradeStatus("Mink V3: collecting chests")
+        AutoMinkV2()
+    elseif race == "Fishman" then
+        SetRaceUpgradeStatus("Shark V3: defeating a Sea Beast")
+        AutoFishV2()
+    elseif race == "Cyborg" then
+        if not CheckFruitplr() then
+            local fruitName = TakeCyborgV3FruitInventory()
+            if fruitName then
+                SetRaceUpgradeStatus("Cyborg V3: loading physical fruit " .. fruitName)
+                ReplicatedStorage.Remotes.CommF_:InvokeServer("LoadFruit", fruitName)
+            else
+                local gacha = getgenv().CuttayCyborgV3Gacha
+                if gacha and gacha:CheckCooldown() then
+                    SetRaceUpgradeStatus("Cyborg V3: buying physical fruit from Zioles Gacha")
+                    gacha:Buy()
+                    task.wait(1)
+                    -- Refresh the new API state after purchase. A true result means
+                    -- another purchase is currently permitted by the server.
+                    gacha:CheckCooldown()
+                else
+                    SetRaceUpgradeStatus("Cyborg V3: Zioles Gacha cooldown / need physical fruit", true)
+                end
+            end
+        else
+            SetRaceUpgradeStatus("Cyborg V3: physical fruit ready for Arowe")
+        end
+    elseif race == "Skypiea" then
+        local target = DetectPlayerAngel()
+        if target then
+            RunRaceV3PlayerKill(target, "Angel V3", items16)
+        else
+            SetRaceUpgradeStatus("Angel V3: no eligible Angel player; hopping server")
+            TweenManager.CancelCurrent()
+            HopServer(8)
+            task.wait(5)
+        end
+    elseif race == "Ghoul" then
+        local target = DetectPlayerGhoul()
+        if target then
+            RunRaceV3PlayerKill(target, "Ghoul V3", items17)
+        else
+            SetRaceUpgradeStatus("Ghoul V3: no eligible players left; hopping server")
+            TweenManager.CancelCurrent()
+            HopServer(8)
+            task.wait(5) -- BNN's retry delay; HopServer also guards overlapping requests.
+        end
+    else
+        SetRaceUpgradeStatus("Unsupported race from server: " .. race, true)
+    end
+    return false
+end
+
 function BuyChipLaw()
 	local result = ReplicatedStorage.Remotes.CommF_:InvokeServer("BlackbeardReward", "Microchip", "2")
 	return result == 1 or result == 2
@@ -2645,6 +4031,43 @@ local cyborgStateFile = configFolder .. "/" .. username .. "-cyborg.txt"
 local cyborgStateMemory = "NaN"
 local CYBORG_MIN_SERVER_AGE = 4 * 60 * 60
 local CYBORG_MAX_CHESTS = 55
+getgenv().CuttayCyborgRuntime = getgenv().CuttayCyborgRuntime or {
+	SummonCooldown = 10,
+	LastSummonAt = -math.huge,
+}
+getgenv().CuttayCyborgRuntime.SummonCooldown = 10
+
+function SetCyborgStatus(message)
+    SetRaceUpgradeStatus("Cyborg: " .. message)
+    if getgenv().Mode == "CuttayV4" and getgenv().CuttayCyborgStatusReporter then
+        getgenv().CuttayCyborgStatusReporter("Cyborg: " .. message)
+    end
+end
+
+function TryCyborgRaidSummon()
+	local runtime = getgenv().CuttayCyborgRuntime
+	if tick() - runtime.LastSummonAt < runtime.SummonCooldown then return false end
+	local map = Workspace:FindFirstChild("Map")
+	local circle = map and map:FindFirstChild("CircleIsland")
+	local raidSummon = circle and circle:FindFirstChild("RaidSummon")
+	local button = raidSummon and raidSummon:FindFirstChild("Button")
+	local main = button and button:FindFirstChild("Main")
+	local detector = main and main:FindFirstChildOfClass("ClickDetector")
+    if not detector then
+        SetCyborgStatus("waiting for Law raid button to load")
+        return false
+    end
+    if main:IsA("BasePart") and localPlayer:DistanceFromCharacter(main.Position) > 8 then
+        SetCyborgStatus("tween to Law raid button")
+        ToTarget(main.CFrame * CFrame.new(0, 4, 4), false, true)
+        return false
+    end
+	runtime.LastSummonAt = tick()
+    SetCyborgStatus("activating Law raid button")
+    local ok, err = pcall(function() fireclickdetector(detector) end)
+    if not ok then error("Cyborg raid button: " .. tostring(err)) end
+    return true
+end
 
 local function IsCyborgChestServerOldEnough()
 	local origin = Workspace:FindFirstChild("_WorldOrigin")
@@ -2655,18 +4078,61 @@ local function IsCyborgChestServerOldEnough()
 	local oldestTimeIn
 	for _, object in ipairs(locations:GetDescendants()) do
 		local timeIn = tonumber(object:GetAttribute("TimeIn"))
-		if timeIn and timeIn >= 1400000000 and timeIn <= serverNow + 60 then
+		if timeIn and timeIn >= 1400000000 and timeIn <= serverNow + 60
+			and serverNow - timeIn <= 14 * 24 * 60 * 60
+		then
 			oldestTimeIn = not oldestTimeIn and timeIn or math.min(oldestTimeIn, timeIn)
 		end
 	end
 	return oldestTimeIn ~= nil and serverNow - oldestTimeIn >= CYBORG_MIN_SERVER_AGE
 end
 
+function ShouldCyborgHopChest()
+	return Settings["Auto Get Cyborg Hop Collect Chest"] == true or getgenv().Mode == "CuttayV4"
+end
+
 local function HopForCyborgChest()
-	if getgenv().DelayHop then return end
+	if getgenv().DelayHop then return false end
 	getgenv().DelayHop = true
-	HopLessAll()
+	TweenManager.CancelCurrent()
+	task.spawn(function()
+		-- Match autocy.lua: scan __ServerBrowser for a low server (1-7
+		-- players), prefer the least populated result, and join through the
+		-- game's own __ServerBrowser remote. Server age is verified again
+		-- after arriving because the browser does not expose TimeIn.
+		local pool = getOpenServers(7, 100, 1)
+		local lowPool = {}
+		for _, server in ipairs(pool) do
+			if server.count >= 1 and server.count <= 7 then
+				table.insert(lowPool, server)
+			end
+		end
+		table.sort(lowPool, function(a, b) return a.count < b.count end)
+		local chosen = lowPool[1]
+		if chosen then
+			_hopTried[chosen.id] = true
+			teleportViaServerBrowser(chosen.id, chosen.placeId)
+		else
+			-- Clear only the visited cache and rescan once, rather than falling
+			-- back to the patched TeleportService route.
+			table.clear(_hopTried)
+			_hopTried[tostring(game.JobId)] = true
+			pool = getOpenServers(7, 100, 1)
+			for _, server in ipairs(pool) do
+				if server.count >= 1 and server.count <= 7 then
+					table.insert(lowPool, server)
+				end
+			end
+			table.sort(lowPool, function(a, b) return a.count < b.count end)
+			chosen = lowPool[1]
+			if chosen then
+				_hopTried[chosen.id] = true
+				teleportViaServerBrowser(chosen.id, chosen.placeId)
+			end
+		end
+	end)
 	task.delay(8, function() getgenv().DelayHop = false end)
+	return true
 end
 
 local function ReadCyborgState()
@@ -2728,21 +4194,55 @@ local ToggleAutoGetFullyCyborg
 function GetCyborg()
 	HookCyborgNotifications()
 	local trainerState = ReplicatedStorage.Remotes.CommF_:InvokeServer("CyborgTrainer", "Check")
-	if trainerState == 2 then
+    local trainerUnlocked = trainerState == true or trainerState == 2
+    if localPlayer.Data.Race.Value == "Cyborg" then
+		SetCyborgStatus("race acquired")
 		if Settings["Auto Get Fully Cyborg"] and not Settings["Auto Upgrade Race V2-V3"] then
 			UpgradeRaceV2AndV3()
 		end
 		return
 	end
+
+	-- Resolve every fragment requirement before requesting Sea 2. This order is
+	-- essential after a teleport/re-execute: otherwise GetCyborg drags the player
+	-- back to Sea 2 before the Tyrant worker can restore its Sea 3 farming phase.
+	local fragments = 0
+	pcall(function() fragments = tonumber(localPlayer.Data.Fragments.Value) or 0 end)
+	local fragmentMode = tostring(Settings["LockFragment"] or ""):lower()
+	local savedState = ReadCyborgState()
+	if fragmentMode == "farmkhithieu" and type(getgenv().RequestFragmentFarm) == "function" then
+        if trainerUnlocked and fragments < 2500 then
+            SetCyborgStatus("farm fragments for purchase: " .. fragments .. "/2500")
+			getgenv().RequestFragmentFarm(2500)
+			return
+		end
+        if not trainerUnlocked and savedState == "unlock" and fragments < 1000
+			and not DetectItemPlr("Microchip") and not DetectItemPlr("Core Brain")
+			and not CheckNameBoss("Order")
+		then
+            SetCyborgStatus("farm fragments for Law chip: " .. fragments .. "/1000")
+			getgenv().RequestFragmentFarm(1000)
+			return
+		end
+	end
 	if not GoToSea(getgenv().CheckPlaceId2) then
+        SetCyborgStatus("traveling to Sea 2")
 		return
 	end
-	if trainerState then
-		ReplicatedStorage.Remotes.CommF_:InvokeServer("CyborgTrainer", "Buy")
+    if trainerUnlocked then
+        if fragments < 2500 then
+            SetCyborgStatus("need 2500 fragments: " .. fragments .. "/2500")
+            return
+        end
+        SetCyborgStatus("buying unlocked race")
+        local result = ReplicatedStorage.Remotes.CommF_:InvokeServer("CyborgTrainer", "Buy")
+        task.wait(1)
+        if localPlayer.Data.Race.Value ~= "Cyborg" then
+            SetCyborgStatus("purchase pending; server response: " .. tostring(result))
+        end
 		return
 	end
 
-	local savedState = ReadCyborgState()
 	if DetectItemPlr("Core Brain") then
 		savedState = "unlock"
 		WriteCyborgState(savedState)
@@ -2757,14 +4257,14 @@ function GetCyborg()
 
 	if savedState == "NaN" and not enabled6 and not DetectItemPlr("Core Brain") then
 		local detectStarted = tick()
+        SetCyborgStatus("checking Fist / Core Brain progress")
+        if not TryCyborgRaidSummon() then return end
 		repeat
-			wait(1)
-			if Workspace:FindFirstChild("Map") and Workspace.Map:FindFirstChild("CircleIsland") and Workspace.Map.CircleIsland:FindFirstChild("RaidSummon") then
-				fireclickdetector(Workspace.Map.CircleIsland.RaidSummon.Button.Main.ClickDetector)
-			end
+			wait(0.25)
 		until DetectkeyCyborg("{color1_Green}Please supply a {item1} to continue.{color1_/}")
 			or (DetectkeyCyborg("{color1_Red}Microchip not found.{color1_/}"))
-			or tick() - detectStarted >= 15
+			or ReadCyborgState() ~= "NaN"
+			or tick() - detectStarted >= 5
 			or not (Settings["Auto Get Cyborg"] or Settings["Auto Get Fully Cyborg"])
 		local callback18 = DetectkeyCyborg
 		if callback18("{color1_Red}Microchip not found.{color1_/}") then
@@ -2781,71 +4281,120 @@ function GetCyborg()
 	end
 	if Settings["Auto Get Fully Cyborg"] and not CheckNameBoss("Order") and not enabled5 then
 		if not DetectItemPlr("Fist of Darkness") then
-			if Settings["Auto Get Cyborg Hop Collect Chest"] and not IsCyborgChestServerOldEnough() then
+			if ShouldCyborgHopChest() and not IsCyborgChestServerOldEnough() then
+                SetCyborgStatus("hop for chest server aged 4h+")
 				HopForCyborgChest()
 				return
 			end
-			if count11 >= CYBORG_MAX_CHESTS and Settings["Auto Get Cyborg Hop Collect Chest"] then
+			if count11 >= CYBORG_MAX_CHESTS and ShouldCyborgHopChest() then
 				HopForCyborgChest()
 				return
 			end
-			local part2 = GetNearestChest()
-			if part2 then
-				count11 = count11 + 1
-				local chestTick = nil -- Fixed variable shadowing (ngu.md bug fix)
-				repeat
-					task.wait()
-					if
-						(localPlayer.Character.HumanoidRootPart.Position - part2.Position).Magnitude <= 5
-					then
-						if not chestTick then
-							chestTick = (tick())
-						elseif tick() - chestTick >= 5 then
-							Instance.new("IntValue", part2).Name = "Ignored"
-							wait(0.5)
-						end
-						VirtualInputManager:SendKeyEvent(true, "Space", false, game)
-						wait()
-						VirtualInputManager:SendKeyEvent(false, "Space", false, game)
+			-- Stay in one collector loop so the next chest starts immediately after
+			-- the previous one is touched; do not return to the 0.5s race scheduler.
+			while (Settings["Auto Get Cyborg"] or Settings["Auto Get Fully Cyborg"])
+				and not DetectItemPlr("Fist of Darkness")
+				and count11 < CYBORG_MAX_CHESTS
+			do
+				-- Same safety check as autocy.lua: revalidate TimeIn every ten
+				-- collected chests so a bad/stale age reading cannot consume all 55.
+				if count11 > 0 and count11 % 10 == 0
+					and getgenv().CuttayCyborgRuntime.LastAgeCheckChest ~= count11
+				then
+					getgenv().CuttayCyborgRuntime.LastAgeCheckChest = count11
+					if ShouldCyborgHopChest() and not IsCyborgChestServerOldEnough() then
 						TweenManager.CancelCurrent()
-					end
-					ToTarget(part2.CFrame, true)
-				until not part2
-					or not part2.Parent
-					or not (Settings["Auto Get Cyborg"] or Settings["Auto Get Fully Cyborg"])
-					or (part2:GetAttribute("IsDisabled"))
-					or (part2:FindFirstChild("Ignored"))
-					or not part2:FindFirstChild("TouchInterest")
-			else
-				local value7 = PathFindChest()
-				if value7 then
-					ToTarget(value7.Part.CFrame)
-					if localPlayer:DistanceFromCharacter(value7.Part.Position) <= 100 or (GetNearestChest()) then
-						Instance.new("IntValue", value7).Name = "Ignored"
-					end
-				else
-					if Workspace:FindFirstChild("_WorldOrigin") and Workspace._WorldOrigin:FindFirstChild("PlayerSpawns") and Workspace._WorldOrigin.PlayerSpawns:FindFirstChild("Pirates") then
-						for unusedIndex, player in
-							pairs(Workspace._WorldOrigin.PlayerSpawns.Pirates:GetChildren())
-						do
-							if player:FindFirstChild("Ignored") then
-								player:FindFirstChild("Ignored"):Destroy()
-							end
-						end
+						HopForCyborgChest()
+						return
 					end
 				end
+				local chest = GetNearestChest()
+				if not chest then
+                    SetCyborgStatus("no available chest; checking next server")
+					TweenManager.CancelCurrent()
+					if ShouldCyborgHopChest() then HopForCyborgChest() end
+					return
+				end
+
+				local root = localPlayer.Character and localPlayer.Character:FindFirstChild("HumanoidRootPart")
+				if not root then
+					task.wait(0.1)
+					continue
+				end
+
+				local delta = chest.Position - root.Position
+                SetCyborgStatus("collecting chest " .. tostring(count11 + 1) .. "/" .. tostring(CYBORG_MAX_CHESTS))
+				local direction = delta.Magnitude > 0.01 and delta.Unit or root.CFrame.LookVector
+				local passPosition = chest.Position + direction * 3.5
+				-- Preserve current rotation. Reorienting the whole character toward
+				-- every chest makes the root visibly snap when the next target changes.
+				local passCFrame = CFrame.new(passPosition) * (root.CFrame - root.Position)
+				local chestStartedAt = tick()
+				local passedChest = false
+				local travelDirection = direction
+				local chestPosition = chest.Position
+
+				-- Existing shared TweenService, forced even inside 15 studs. Keep the
+				-- manager's character lock active while passing through the chest.
+				root.AssemblyLinearVelocity = Vector3.zero
+				root.AssemblyAngularVelocity = Vector3.zero
+				TweenManager.TweenChest(passCFrame)
+				repeat
+					task.wait()
+					root = localPlayer.Character and localPlayer.Character:FindFirstChild("HumanoidRootPart")
+					if root then
+						-- Crossing the chest plane proves the root actually travelled through
+						-- it; a radius check could stop several studs before contact.
+						if (root.Position - chestPosition):Dot(travelDirection) >= 0 then
+							passedChest = true
+							TweenManager.CancelChestTweenOnly()
+						end
+					end
+				until not chest
+					or passedChest
+					or DetectItemPlr("Fist of Darkness")
+					or not (Settings["Auto Get Cyborg"] or Settings["Auto Get Fully Cyborg"])
+					or tick() - chestStartedAt >= 15
+
+				local collected = passedChest or not chest.Parent or chest:GetAttribute("IsDisabled") or not chest.CanTouch
+				-- Never let the old route finish after collection. The while-loop
+				-- resolves the next chest immediately and creates one new straight tween.
+				if collected then TweenManager.CancelChestTweenOnly() end
+				if collected then
+					count11 = count11 + 1
+					-- Replication can disable the chest one frame later. Ignore it now
+					-- so GetNearestChest immediately resolves the next route.
+					if chest.Parent and chest.CanTouch and not chest:FindFirstChild("Ignored") then
+						Instance.new("IntValue", chest).Name = "Ignored"
+					end
+				elseif tick() - chestStartedAt >= 15 and not chest:FindFirstChild("Ignored") then
+					Instance.new("IntValue", chest).Name = "Ignored"
+				end
+				if not collected or DetectItemPlr("Fist of Darkness")
+					or not (Settings["Auto Get Cyborg"] or Settings["Auto Get Fully Cyborg"])
+				then
+					TweenManager.CancelCurrent()
+				end
+				-- No delay here: loop immediately resolves and starts the next chest.
+			end
+
+			TweenManager.CancelCurrent()
+			if count11 >= CYBORG_MAX_CHESTS and ShouldCyborgHopChest() then
+				HopForCyborgChest()
 			end
 		else
+			SetCyborgStatus("inserting Fist of Darkness")
 			wait(1)
 			local fist = localPlayer.Backpack:FindFirstChild("Fist of Darkness")
 			local humanoid = localPlayer.Character and localPlayer.Character:FindFirstChildOfClass("Humanoid")
 			if fist and humanoid then humanoid:EquipTool(fist) end
+            local fistStarted = tick()
 			repeat
-				wait()
-				if Workspace:FindFirstChild("Map") and Workspace.Map:FindFirstChild("CircleIsland") and Workspace.Map.CircleIsland:FindFirstChild("RaidSummon") then
-					fireclickdetector(Workspace.Map.CircleIsland.RaidSummon.Button.Main.ClickDetector)
-				end
-			until not DetectItemPlr("Fist of Darkness")
+				wait(0.25)
+				TryCyborgRaidSummon()
+            until not DetectItemPlr("Fist of Darkness") or tick() - fistStarted >= 20
+                or not (Settings["Auto Get Cyborg"] or Settings["Auto Get Fully Cyborg"])
+            if DetectItemPlr("Fist of Darkness") then return end
 			wait(0.5)
 			enabled5 = true
 			WriteCyborgState("unlock")
@@ -2854,17 +4403,17 @@ function GetCyborg()
 	end
 	if enabled5 then
 		if DetectItemPlr("Core Brain") then
+            SetCyborgStatus("inserting Core Brain")
 			local brain = localPlayer.Backpack:FindFirstChild("Core Brain")
 			local humanoid = localPlayer.Character and localPlayer.Character:FindFirstChildOfClass("Humanoid")
 			if brain and humanoid then humanoid:EquipTool(brain) end
-			if Workspace:FindFirstChild("Map") and Workspace.Map:FindFirstChild("CircleIsland") and Workspace.Map.CircleIsland:FindFirstChild("RaidSummon") then
-				fireclickdetector(Workspace.Map.CircleIsland.RaidSummon.Button.Main.ClickDetector)
-			end
+			TryCyborgRaidSummon()
 			WriteCyborgState("unlock")
 			return
 		end
 		local character3 = CheckNameBoss("Order")
 		if character3 then
+            SetCyborgStatus("defeating Order for Core Brain")
 			repeat
 				task.wait()
 				SizePart(character3)
@@ -2878,115 +4427,545 @@ function GetCyborg()
 			until not IsMobAlive(character3)
 				or not (Settings["Auto Get Cyborg"] or Settings["Auto Get Fully Cyborg"])
 		elseif not DetectItemPlr("Microchip") and localPlayer.Data.Fragments.Value >= 1000 then
+            SetCyborgStatus("buying Law microchip")
 			BuyChipLaw()
 			wait(2)
+		elseif not DetectItemPlr("Microchip")
+			and tostring(Settings["LockFragment"] or ""):lower() == "farmkhithieu"
+			and type(getgenv().RequestFragmentFarm) == "function"
+		then
+			getgenv().RequestFragmentFarm(1000)
 		elseif DetectItemPlr("Microchip") then
-			if Workspace:FindFirstChild("Map") and Workspace.Map:FindFirstChild("CircleIsland") and Workspace.Map.CircleIsland:FindFirstChild("RaidSummon") then
-				fireclickdetector(Workspace.Map.CircleIsland.RaidSummon.Button.Main.ClickDetector)
-			end
+            SetCyborgStatus("summoning Order with microchip")
+			TryCyborgRaidSummon()
 		end
 	end
 end
 
+function SetGhoulStatus(message)
+    SetRaceUpgradeStatus("Ghoul: " .. message)
+    if getgenv().Mode == "CuttayV4" then getgenv().CuttayV4Status = "Ghoul: " .. message end
+end
+
+function EnterCursedShipForGhoul()
+    local character = localPlayer.Character
+    local root = character and character:FindFirstChild("HumanoidRootPart")
+    local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+    if not root or not humanoid or humanoid.Health <= 0 then return false end
+    local map = Workspace:FindFirstChild("Map")
+    local ship = map and map:FindFirstChild("GhostShip")
+    local gate = ship and ship:FindFirstChild("Teleport")
+    local gateCF = gate and gate:IsA("BasePart") and gate.CFrame
+        or CFrame.new(-6496.898, 89.035, -116.509, 0.8192, 0, -0.5736, 0, -1, 0, -0.5736, 0, -0.8192)
+    if (root.Position - Vector3.new(920.478, 154.901, 32838.965)).Magnitude <= 3000 then
+        if getgenv().GhoulGateTween then
+            if getgenv().GhoulGateTween == CurrentTween then TweenManager.CancelCurrent() end
+            pcall(function() getgenv().GhoulGateTween:Cancel() end)
+            getgenv().GhoulGateTween = nil
+        end
+        return true
+    end
+    SetGhoulStatus("tween to outside Cursed Ship gate")
+    if humanoid.Sit then humanoid.Jump = true; return false end
+    local tween = getgenv().GhoulGateTween
+    if not tween or tween.PlaybackState ~= Enum.PlaybackState.Playing then
+        local tags = game:GetService("CollectionService")
+        if not tags:HasTag(localPlayer, "Teleporting") then
+            tags:AddTag(localPlayer, "Teleporting")
+            task.delay(1.5, function() tags:RemoveTag(localPlayer, "Teleporting") end)
+        end
+        -- Only the portal's position is needed; its upside-down part rotation is not a character pose.
+        local uprightGate = CFrame.new(gateCF.Position) * (root.CFrame - root.Position)
+        getgenv().GhoulGateTween = ToTarget(uprightGate, false, true)
+    end
+    root.AssemblyLinearVelocity = Vector3.zero
+    root.AssemblyAngularVelocity = Vector3.zero
+    return false
+end
+
+function ExitCursedShipForGhoul()
+    local character = localPlayer.Character
+    local root = character and character:FindFirstChild("HumanoidRootPart")
+    local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+    if not root or not humanoid or humanoid.Health <= 0 then return false end
+    if localPlayer:GetAttribute("CurrentLocation") ~= "Cursed Ship"
+        and (root.Position - Vector3.new(920.478, 154.901, 32838.965)).Magnitude > 3000 then
+        getgenv().GhoulExitRequestAt = nil
+        return true
+    end
+    SetGhoulStatus("exiting Cursed Ship")
+    if humanoid.Sit then humanoid.Jump = true; return false end
+    local map = Workspace:FindFirstChild("Map")
+    local inside = map and map:FindFirstChild("GhostShipInterior")
+    local outside = map and map:FindFirstChild("GhostShip")
+    local gate = inside and inside:FindFirstChild("Teleport")
+    local spawn = outside and outside:FindFirstChild("TeleportSpawn")
+    local gateCF = gate and gate:IsA("BasePart") and gate.CFrame or CFrame.new(920.478, 154.901, 32838.965)
+    if (root.Position - gateCF.Position).Magnitude > 12 then
+        ToTarget(CFrame.new(gateCF.Position) * (root.CFrame - root.Position), false, true)
+    elseif tick() - (getgenv().GhoulExitRequestAt or -math.huge) >= 4 then
+        TweenManager.CancelCurrent()
+        getgenv().GhoulExitRequestAt = tick()
+        local tags = game:GetService("CollectionService")
+        if not tags:HasTag(localPlayer, "Teleporting") then
+            tags:AddTag(localPlayer, "Teleporting")
+            task.delay(1.5, function() tags:RemoveTag(localPlayer, "Teleporting") end)
+        end
+        local spawnPos = spawn and spawn:IsA("BasePart") and spawn.Position or Vector3.new(-6508.558, 89.035, -132.840)
+        ReplicatedStorage.Remotes.CommF_:InvokeServer("requestEntrance", spawnPos)
+    end
+    return false
+end
+
 function GetRaceGhoul()
-	if not GoToSea(getgenv().CheckPlaceId2) then
-		return
+    if localPlayer.Data.Race.Value == "Ghoul" then return ExitCursedShipForGhoul() end
+    if not GoToSea(getgenv().CheckPlaceId2) then
+        SetGhoulStatus("traveling to Sea 2")
+        return false
+    end
+    local unlocked = ReplicatedStorage.Remotes.CommF_:InvokeServer("Ectoplasm", "BuyCheck", 4, true)
+    local changeState = tonumber(unlocked) ~= 2
+        and ReplicatedStorage.Remotes.CommF_:InvokeServer("Ectoplasm", "Change", 4, true)
+    if localPlayer.Data.Race.Value == "Ghoul" then return ExitCursedShipForGhoul() end
+    if tonumber(unlocked) == 2 or tonumber(changeState) == 1 then
+        SetGhoulStatus("changing to unlocked race")
+        ReplicatedStorage.Remotes.CommF_:InvokeServer("Ectoplasm", "BuyCheck", 4)
+        local result = ReplicatedStorage.Remotes.CommF_:InvokeServer("Ectoplasm", "Change", 4)
+        if localPlayer.Data.Race.Value ~= "Ghoul" then
+            SetGhoulStatus("change pending; response: " .. tostring(result))
+        end
+        return localPlayer.Data.Race.Value == "Ghoul" and ExitCursedShipForGhoul()
+    end
+    if not EnterCursedShipForGhoul() then return false end
+    if localPlayer.Data.Race.Value == "Ghoul" then return ExitCursedShipForGhoul() end
+    local target
+    if not CheckCountItem("Ectoplasm", 100) then
+        local names = { "Ship Deckhand", "Ship Steward", "Ship Officer", "Ship Engineer" }
+        SetGhoulStatus("farming 100 Ectoplasm")
+        target = DetectMob(names)
+        if not target then
+            if #items3 >= #names then table.clear(items3) end
+            local name = DetectNameTablePart(names)
+            local spawn = DetectPartSpawnMob(name)
+            if spawn then
+                ToTarget(spawn.CFrame * CFrame.new(0, 60, 0))
+                if localPlayer:DistanceFromCharacter(spawn.Position) <= 100 then table.insert(items3, name) end
+            else
+                SetGhoulStatus("loading ship enemy spawns")
+                ToTarget(CFrame.new(923.213, 126.976, 32852.832), false, true)
+            end
+            return false
+        end
+        BringMob(target)
+    elseif DetectItemPlr("Hellfire Torch") then
+        local npc = CFrame.new(918.615234, 122.202454, 33454.3789)
+        SetGhoulStatus("returning Torch to Experimic")
+        if localPlayer:DistanceFromCharacter(npc.Position) > 8 then
+            ToTarget(npc)
+        else
+            ReplicatedStorage.Remotes.CommF_:InvokeServer("Ectoplasm", "BuyCheck", 4)
+            local result = ReplicatedStorage.Remotes.CommF_:InvokeServer("Ectoplasm", "Buy", 4)
+            if tonumber(result) == 2 and localPlayer.Data.Race.Value ~= "Ghoul" then
+                ReplicatedStorage.Remotes.CommF_:InvokeServer("Ectoplasm", "Change", 4)
+            end
+            SetGhoulStatus("purchase response: " .. tostring(result))
+        end
+        return localPlayer.Data.Race.Value == "Ghoul" and ExitCursedShipForGhoul()
+    else
+        target = CheckNameBoss("Cursed Captain")
+        if not target then
+            SetGhoulStatus("finding Cursed Captain / waiting for API join")
+            if Settings["Hop Server Get Ghoul"] then SpecialHop("Cursed Captain") end
+            return false
+        end
+        SetGhoulStatus("defeating Cursed Captain for Torch")
+    end
+    if IsMobAlive(target) then
+        SizePart(target)
+        UsedualFlock()
+        ClickM1(target)
+        local offset = Settings["Select Weapon"] == "Blox Fruit"
+            and CFrame.new(-7, 20, 0) or CFrame.new(7, 20, 0)
+        TweenManager.FollowMob(target, offset)
+    end
+    return false
+end
+
+--------------------------------------------------------------------------------
+-- TYRANT OF THE SKIES FRAGMENT ENGINE (ported from bnn.lua FarmMethod)
+--------------------------------------------------------------------------------
+local TYRANT_TIKI_POSITION = CFrame.new(-16204.0810546875, 9.0863618850708, 479.2259521484375)
+local TYRANT_MOBS = { "Isle Champion", "Serpent Hunter", "Skull Slayer", "Sun-kissed Warrior" }
+local tyrantSpawnCursor = 0
+local requestedFragmentTarget = tonumber(getgenv().TyrantFragmentFarmRequired) or 0
+local cachedGearFragmentTarget = 0
+local lastGearFragmentCheck = 0
+local TyrantMouse
+pcall(function() TyrantMouse = require(ReplicatedStorage.Mouse) end)
+
+getgenv().TyrantFragmentFarmActive = requestedFragmentTarget > 0
+getgenv().TyrantFragmentStatus = requestedFragmentTarget > 0 and "RESTORING_REQUEST" or "IDLE"
+
+local function GetLockConfigValue(key)
+	local joinConfig = getgenv().JoinV4Config
+	if (getgenv().Mode == "OneClickV4" or getgenv().Mode == "CuttayV4")
+		and type(joinConfig) == "table" and joinConfig[key] ~= nil then
+		return joinConfig[key]
 	end
-	if
-		localPlayer.Data.Race.Value == "Ghoul"
-		or ReplicatedStorage.Remotes.CommF_:InvokeServer("Ectoplasm", "BuyCheck", 4, true) == 2
-		or ReplicatedStorage.Remotes.CommF_:InvokeServer("Ectoplasm", "Change", 4, true) == 1
+	return Settings[key]
+end
+
+local function RequestFragmentFarm(amount)
+	local requestedAmount = tonumber(amount) or 0
+	-- farmkhithieu is a reserve-building mode: once any race/gear workflow
+	-- reports insufficient fragments, farm all the way to 10,000 before the
+	-- caller is allowed to continue. Numeric LockFragment keeps its old logic.
+	if tostring(GetLockConfigValue("LockFragment") or ""):lower() == "farmkhithieu"
+		and requestedAmount > 0
 	then
-		uiLibrary.CreateNoti({ Title = "Skider Hub V4", Desc = "Plz Turn Off", ShowTime = 5 })
-		wait(5)
-		return
+		requestedAmount = 10000
 	end
-	if not CheckCountItem("Ectoplasm", 100) then
-		local items18 = { "Ship Deckhand", "Ship Steward", "Ship Officer", "Ship Engineer" }
-		local character3 = DetectMob(items18)
-		if character3 then
-			repeat
-				task.wait()
-				SizePart(character3)
-				BringMob(character3)
-				UsedualFlock()
-				ClickM1(character3)
-				if Settings["Select Weapon"] == "Blox Fruit" then
-					ToTarget(character3.HumanoidRootPart.CFrame * CFrame.new(-7, 20, 0))
-				else
-					ToTarget(character3.HumanoidRootPart.CFrame * CFrame.new(7, 20, 0))
-				end
-			until not IsMobAlive(character3) or not Settings["Auto Get Ghoul"]
-		elseif typeof(items18) == "table" then
-			if #items3 >= #items18 then
-				items3 = {}
-				return
-			end
-			local part2 = DetectPartSpawnMob(DetectNameTablePart(items18))
-			if part2 then
-				table.insert(items3, DetectNameTablePart(items18))
-				repeat
-					wait()
-					ToTarget(part2.CFrame * CFrame.new(0, 60, 0))
-				until localPlayer:DistanceFromCharacter(part2.Position) <= 100
-					or (DetectMob(items18))
-					or not Settings["Auto Get Ghoul"]
-				wait(1)
-			end
-		else
-			local part2 = DetectPartSpawnMob(items18, true)
-			if part2 then
-				Instance.new("IntValue", part2).Name = "Ignored"
-				repeat
-					wait()
-					ToTarget(part2.CFrame * CFrame.new(0, 60, 0))
-				until localPlayer:DistanceFromCharacter(part2.Position) <= 100
-					or (DetectMob(items18))
-					or not Settings["Auto Get Ghoul"]
-				wait(1)
-			else
-				DeleteIgnoredMobSpawn()
-			end
-		end
-		return
+	requestedFragmentTarget = math.max(requestedFragmentTarget, requestedAmount)
+	getgenv().TyrantFragmentFarmRequired = requestedFragmentTarget
+	getgenv().TyrantFragmentFarmActive = requestedFragmentTarget > 0
+end
+getgenv().RequestFragmentFarm = RequestFragmentFarm
+
+local function IsSea3ForTyrant()
+	local map = tostring(Workspace:GetAttribute("MAP") or "")
+	return map == "Sea3" or game.PlaceId == 7449423635 or game.PlaceId == 100117331123089
+end
+
+local function TyrantFindBoss()
+	return CheckNameBoss("Tyrant of the Skies")
+end
+
+local function TyrantGetIsland()
+	local map = Workspace:FindFirstChild("Map")
+	local tiki = map and map:FindFirstChild("TikiOutpost", true)
+	return tiki and tiki:FindFirstChild("IslandModel", true)
+end
+
+local function TyrantEyesReady(island)
+	if not island then return false end
+	for index = 1, 4 do
+		local eye = island:FindFirstChild("Eye" .. index, true)
+		if not eye or eye.Transparency ~= 0 then return false end
 	end
-	if DetectItemPlr("Hellfire Torch") then
-		local targetPos = CFrame.new(
-			918.615234, 122.202454, 33454.3789,
-			-0.999998808, 0, 0.00172644004,
-			0, 1, 0,
-			-0.00172644004, 0, -0.999998808
-		)
-		if (targetPos.Position - localPlayer.Character.HumanoidRootPart.Position).Magnitude <= 8 then
-			ReplicatedStorage.Remotes.CommF_:InvokeServer("Ectoplasm", "BuyCheck", 4)
-			ReplicatedStorage.Remotes.CommF_:InvokeServer("Ectoplasm", "Buy", 4)
-		else
-			ToTarget(targetPos)
-		end
-	else
-		local character3 = CheckNameBoss("Cursed Captain")
-		if character3 then
-			repeat
-				task.wait()
-				SizePart(character3)
-				UsedualFlock()
-				ClickM1(character3)
-				if Settings["Select Weapon"] == "Blox Fruit" then
-					ToTarget(character3.HumanoidRootPart.CFrame * CFrame.new(-7, 20, 0))
-				else
-					ToTarget(character3.HumanoidRootPart.CFrame * CFrame.new(7, 20, 0))
-				end
-			until not IsMobAlive(character3) or not Settings["Auto Get Ghoul"]
-			wait(5)
-		else
-			if Settings["Hop Server Get Ghoul"] then
-				SpecialHop("Cursed Captain")
-			end
-			uiLibrary.CreateNoti({ Title = "Skider Hub V4", Desc = "Wating Boss Spawn", ShowTime = 5 })
-			wait(5)
+	return true
+end
+
+local function DetectModelDestroyTyrant()
+	local island = TyrantGetIsland()
+	local arena = island and island:FindFirstChild("EagleBossArena", true)
+	if not arena then return nil end
+	for _, object in ipairs(arena:GetChildren()) do
+		if object.Name == "Tree" and not object:GetAttribute("AlreadyDestroyedClient") then
+			return object
 		end
 	end
 end
+
+local function TyrantObjectCFrame(object)
+	if not object then return nil end
+	if object:IsA("Model") then return object:GetPivot() end
+	if object:IsA("BasePart") then return object.CFrame end
+	local part = object:FindFirstChildWhichIsA("BasePart", true)
+	return part and part.CFrame
+end
+
+local function TyrantSpamSkullGuitar(targetCFrame)
+	local character = localPlayer.Character
+	if not character then return false end
+	local guitar = character:FindFirstChild("Skull Guitar")
+	if not guitar then
+		local backpackGuitar = localPlayer.Backpack:FindFirstChild("Skull Guitar")
+		local humanoid = character:FindFirstChildOfClass("Humanoid")
+		if backpackGuitar and humanoid then
+			humanoid:EquipTool(backpackGuitar)
+			guitar = character:FindFirstChild("Skull Guitar") or backpackGuitar
+		end
+	end
+	if not guitar then return false end
+	local remote = guitar:FindFirstChild("RemoteEvent")
+	if not remote then return false end
+	local reloading = false
+	pcall(function()
+		reloading = require(ReplicatedStorage.Modules.CombatUtil):IsGunReloading(guitar)
+	end)
+	if reloading then return false end
+	remote:FireServer("TAP", targetCFrame.Position)
+	return true
+end
+
+local function TyrantDestroyTree(tree)
+	local targetCFrame = TyrantObjectCFrame(tree)
+	if not targetCFrame then return end
+	if localPlayer:DistanceFromCharacter(targetCFrame.Position) > 10 then
+		ToTarget(targetCFrame)
+		return
+	end
+
+	getgenv().AimPos = targetCFrame
+	getgenv().TyrantAimPosition = targetCFrame
+	pcall(function()
+		if TyrantMouse then
+			TyrantMouse.Hit = targetCFrame
+			TyrantMouse.Target = tree
+		end
+	end)
+	if CheckItemInventory("Skull Guitar") then
+		local character = localPlayer.Character
+		local loadedGuitar = character and character:FindFirstChild("Skull Guitar")
+			or localPlayer.Backpack:FindFirstChild("Skull Guitar")
+		if not loadedGuitar then
+			ReplicatedStorage.Remotes.CommF_:InvokeServer("LoadItem", "Skull Guitar")
+		else
+			TyrantSpamSkullGuitar(targetCFrame)
+		end
+	else
+		EquipTool(NameWeapon(Settings["Select Weapon"] or "Melee"))
+		local tool = localPlayer.Character and localPlayer.Character:FindFirstChildOfClass("Tool")
+		if tool then pcall(function() tool:Activate() end) end
+		AutoAllSkill()
+	end
+end
+
+local function TyrantAttackMob(mob, isBoss)
+	if not IsMobAlive(mob) then return end
+	SizePart(mob)
+	if not isBoss then BringMob(mob) end
+	getgenv().AimPos = mob.HumanoidRootPart.CFrame
+	getgenv().TyrantAimPosition = mob.HumanoidRootPart.CFrame
+	pcall(function()
+		if TyrantMouse then
+			TyrantMouse.Hit = mob.HumanoidRootPart.CFrame
+			TyrantMouse.Target = mob
+		end
+	end)
+	local offset = Settings["Select Weapon"] == "Blox Fruit"
+		and CFrame.new(-7, 20, 0) or CFrame.new(7, 20, 0)
+	TweenManager.FollowMob(mob, offset)
+	-- Exact bnn.lua Tyrant combat path: selected weapon + real Fast Attack M1.
+	-- Skills are intentionally never fired while attacking Tyrant or its mobs.
+	UsedualFlock()
+	ClickM1(mob)
+end
+
+local function TyrantMoveToNextSpawn()
+	local matches = {}
+	local origin = Workspace:FindFirstChild("_WorldOrigin")
+	local spawns = origin and origin:FindFirstChild("EnemySpawns")
+	for _, spawnPart in ipairs(spawns and spawns:GetChildren() or {}) do
+		local cleanName = tostring(spawnPart.Name):gsub(" %p?Lv%.? %d+%p?", "")
+		if spawnPart:IsA("BasePart") and table.find(TYRANT_MOBS, cleanName) then
+			table.insert(matches, spawnPart)
+		end
+	end
+	table.sort(matches, function(a, b) return a.Name < b.Name end)
+	if #matches == 0 then
+		ToTarget(TYRANT_TIKI_POSITION)
+		return
+	end
+	tyrantSpawnCursor = tyrantSpawnCursor % #matches + 1
+	ToTarget(matches[tyrantSpawnCursor].CFrame * CFrame.new(0, 60, 0))
+end
+
+local function RunTyrantFragmentStep()
+	if not IsSea3ForTyrant() then
+		getgenv().TyrantFragmentStatus = "TRAVEL_SEA_3"
+		ReplicatedStorage.Remotes.CommF_:InvokeServer("TravelZou")
+		task.wait(3)
+		return
+	end
+
+	local boss = TyrantFindBoss()
+	if boss then
+		getgenv().TyrantFragmentStatus = "ATTACKING_TYRANT"
+		TyrantAttackMob(boss, true)
+		return
+	end
+
+	local island = TyrantGetIsland()
+	if not island then
+		getgenv().TyrantFragmentStatus = "MOVING_TO_TIKI"
+		ToTarget(TYRANT_TIKI_POSITION)
+		return
+	end
+
+	if TyrantEyesReady(island) then
+		local tree = DetectModelDestroyTyrant()
+		if tree then
+			getgenv().TyrantFragmentStatus = "BREAKING_TREES"
+			TyrantDestroyTree(tree)
+		else
+			getgenv().TyrantFragmentStatus = "WAITING_TYRANT"
+			ToTarget(TYRANT_TIKI_POSITION)
+		end
+		return
+	end
+
+	local mob = DetectMob(TYRANT_MOBS)
+	if mob then
+		getgenv().TyrantFragmentStatus = "FARMING_TIKI_MOBS"
+		TyrantAttackMob(mob, false)
+	else
+		getgenv().TyrantFragmentStatus = "SEARCHING_TIKI_SPAWNS"
+		TyrantMoveToNextSpawn()
+	end
+end
+
+local function GetNeededFragmentTarget()
+	local mode = tostring(GetLockConfigValue("LockFragment") or "0"):lower()
+	local fixedTarget = tonumber(mode)
+	if fixedTarget then
+		return math.max(0, fixedTarget, getgenv().Mode == "CuttayV4" and requestedFragmentTarget or 0)
+	end
+	if mode ~= "farmkhithieu" then
+		return getgenv().Mode == "CuttayV4" and requestedFragmentTarget or 0
+	end
+
+	local target = math.max(requestedFragmentTarget, tonumber(getgenv().TyrantFragmentFarmRequired) or 0)
+	-- Normalize requests restored from an older execution that may still carry
+	-- the former 1,000/2,500/3,000 target.
+	if target > 0 then
+		target = 10000
+		requestedFragmentTarget = 10000
+		getgenv().TyrantFragmentFarmRequired = 10000
+	end
+	local fragments = 0
+	pcall(function() fragments = tonumber(localPlayer.Data.Fragments.Value) or 0 end)
+	local gearReserveTarget = tonumber(getgenv().TyrantFragmentGearRequired) or 0
+	if gearReserveTarget > 0 then
+		if fragments < gearReserveTarget then
+			target = math.max(target, gearReserveTarget)
+		else
+			getgenv().TyrantFragmentGearRequired = 0
+			gearReserveTarget = 0
+		end
+	end
+	if tick() - lastGearFragmentCheck >= 2 then
+		lastGearFragmentCheck = tick()
+		local ok, code, _, cost = pcall(function()
+			return ReplicatedStorage.Remotes.CommF_:InvokeServer("UpgradeRace", "Check")
+		end)
+		cachedGearFragmentTarget = 0
+		if ok and (code == 2 or code == 4 or code == 7) and tonumber(cost) then
+			cachedGearFragmentTarget = tonumber(cost)
+		end
+	end
+	if fragments < cachedGearFragmentTarget then
+		-- Gear shortage has its own smaller reserve target. Keep it separate
+		-- from race/reroll requests so farmkhithieu does not normalize it to 10k.
+		gearReserveTarget = math.max(6000, cachedGearFragmentTarget)
+		getgenv().TyrantFragmentGearRequired = gearReserveTarget
+		target = math.max(target, gearReserveTarget)
+	end
+	return target
+end
+
+local function ParseLockedRaces()
+	local value = GetLockConfigValue("LockRace")
+	local races, seen = {}, {}
+	local function add(race)
+		race = tostring(race or ""):gsub("^%s+", ""):gsub("%s+$", "")
+		if race ~= "" and race ~= "false" and race ~= "0" and not seen[race] then
+			seen[race] = true
+			table.insert(races, race)
+		end
+	end
+	if type(value) == "table" then
+		for key, race in pairs(value) do
+			if type(key) == "string" and race == true then add(key) else add(race) end
+		end
+	elseif type(value) == "string" then
+		for race in value:gmatch("[^,]+") do add(race) end
+	end
+	return races
+end
+
+task.spawn(function()
+	while task.wait(0.1) do
+		local target = GetNeededFragmentTarget()
+		local fragments = 0
+		pcall(function() fragments = tonumber(localPlayer.Data.Fragments.Value) or 0 end)
+		if target > 0 and fragments < target then
+			getgenv().TyrantFragmentFarmActive = true
+			local ok, err = pcall(RunTyrantFragmentStep)
+			if not ok then
+				warn("[Tyrant Fragment] " .. tostring(err))
+				task.wait(0.5)
+			end
+		else
+			if getgenv().TyrantFragmentFarmActive then TweenManager.CancelCurrent() end
+			getgenv().TyrantFragmentFarmActive = false
+			getgenv().TyrantFragmentStatus = target > 0 and "TARGET_REACHED" or "DISABLED"
+			if target > 0 and fragments >= target then
+				requestedFragmentTarget = 0
+				getgenv().TyrantFragmentFarmRequired = 0
+			end
+		end
+	end
+end)
+
+task.spawn(function()
+	if getgenv().Mode == "CuttayV4" then return end
+	local targetRaces = ParseLockedRaces()
+	if #targetRaces == 0 then return end
+	local function configuredAsHelper()
+		local username = localPlayer.Name
+		local function contains(raw)
+			if type(raw) == "string" then return raw == username end
+			if type(raw) ~= "table" then return false end
+			for key, value in pairs(raw) do
+				if type(key) == "string" and key == username and value == true then return true end
+				if contains(value) then return true end
+			end
+			return false
+		end
+		return contains(Settings["Name Helper TurnV3"])
+			or contains(Settings["Select Players Multi"])
+			or contains(getgenv().HelperList)
+	end
+	if configuredAsHelper() and Settings["Roll Race Helper"] ~= true then return end
+	repeat task.wait() until localPlayer:FindFirstChild("Data") and localPlayer.Data:FindFirstChild("Race")
+
+	local playerGui = localPlayer:FindFirstChild("PlayerGui")
+	local minimal = playerGui and playerGui:FindFirstChild("Main (minimal)")
+	local chooseTeam = minimal and minimal:FindFirstChild("ChooseTeam")
+	if chooseTeam or localPlayer.Team == nil then
+		repeat
+			task.wait()
+			pcall(function()
+				local playerGui = localPlayer:FindFirstChild("PlayerGui")
+				local minimal = playerGui and playerGui:FindFirstChild("Main (minimal)")
+				local chooseTeam = minimal and minimal:FindFirstChild("ChooseTeam")
+				if chooseTeam and chooseTeam.Visible then
+					local button = chooseTeam.Container[Settings["Select Team"] or "Pirates"].Frame.TextButton
+					for _, connection in pairs(getconnections(button.Activated)) do
+						for _, tap in pairs(getconnections(game:GetService("UserInputService").TouchTapInWorld)) do tap:Fire() end
+						connection.Function()
+					end
+				end
+			end)
+		until localPlayer.Team ~= nil
+	end
+
+	while not table.find(targetRaces, localPlayer.Data.Race.Value) do
+		local fragments = 0
+		pcall(function() fragments = tonumber(localPlayer.Data.Fragments.Value) or 0 end)
+		if tostring(GetLockConfigValue("LockFragment") or ""):lower() == "farmkhithieu" and fragments < 3000 then
+			RequestFragmentFarm(3000)
+			repeat
+				task.wait(0.5)
+				pcall(function() fragments = tonumber(localPlayer.Data.Fragments.Value) or 0 end)
+			until fragments >= 3000 or table.find(targetRaces, localPlayer.Data.Race.Value)
+		end
+		if table.find(targetRaces, localPlayer.Data.Race.Value) then break end
+		ReplicatedStorage.Remotes.CommF_:InvokeServer("BlackbeardReward", "Reroll", "2")
+		task.wait(5)
+	end
+end)
 
 function BuyGearV4()
 	if string.find(CheckAcientOneStatus(), "Can Buy Gear") then
@@ -3013,9 +4992,31 @@ local leverTargetCFrame, count12 =
 	),
 	0.2
 
+function GetMysticIslandModel()
+	local map = Workspace:FindFirstChild("Map")
+	if not map then return nil end
+	return map:FindFirstChild("MysticIsland")
+		or map:FindFirstChild("Mystic Island")
+		or map:FindFirstChild("Mirage Island")
+end
+
+function GetMirageLocationMarker()
+	local origin = Workspace:FindFirstChild("_WorldOrigin")
+	local locations = origin and origin:FindFirstChild("Locations")
+	if not locations then return nil end
+	return locations:FindFirstChild("Mirage Island")
+		or locations:FindFirstChild("Mystic Island")
+		or locations:FindFirstChild("MysticIsland")
+end
+
+function IsMiragePresentInServer()
+	return GetMysticIslandModel() ~= nil or GetMirageLocationMarker() ~= nil
+end
+
 function GetBlueGear()
-	if Workspace.Map:FindFirstChild("MysticIsland") then
-		for unusedIndex, child in pairs(Workspace.Map.MysticIsland:GetChildren()) do
+	local mysticIsland = GetMysticIslandModel()
+	if mysticIsland then
+		for unusedIndex, child in pairs(mysticIsland:GetChildren()) do
 			if child:IsA("MeshPart") and child.MeshId == "rbxassetid://10153114969" then
 				return child
 			end
@@ -3024,10 +5025,9 @@ function GetBlueGear()
 end
 
 function GetHighestPoint()
-	if not Workspace.Map:FindFirstChild("MysticIsland") then
-		return nil
-	end
-	for unusedIndex, child in pairs(Workspace.Map.MysticIsland:GetDescendants()) do
+	local mysticIsland = GetMysticIslandModel()
+	if not mysticIsland then return nil end
+	for unusedIndex, child in pairs(mysticIsland:GetDescendants()) do
 		if child:IsA("MeshPart") then
 			if child.MeshId == "rbxassetid://6745037796" then
 				return child
@@ -3239,8 +5239,32 @@ local function PullLeverV4Legacy()
 	end
 end
 
+getgenv().CuttayMirageRuntime = getgenv().CuttayMirageRuntime or {
+	LoadGrace = 5,
+	JobId = tostring(game.JobId),
+	CheckStartedAt = tick(),
+}
+getgenv().CuttayMirageRuntime.LoadGrace = 5
+
+function MirageMapLoadWaitRemaining()
+	local runtime = getgenv().CuttayMirageRuntime
+	local currentJobId = tostring(game.JobId)
+	if runtime.JobId ~= currentJobId then
+		runtime.JobId = currentJobId
+		runtime.CheckStartedAt = tick()
+	end
+	return math.max(0, runtime.LoadGrace - (tick() - runtime.CheckStartedAt))
+end
+
 function PullLeverV4()
+    local leverState = CuttayIsLeverPulled()
+    if leverState == true then return true end
+    if leverState == nil then
+        SetCuttayPullLeverStatusRuntime("waiting for lever verification; not restarting quest")
+        return
+    end
 	if not CheckItemInventory("Valkyrie Helm") or not CheckItemInventory("Mirror Fractal") then
+		SetCuttayPullLeverStatusRuntime("missing Valkyrie Helm or Mirror Fractal")
 		uiLibrary.CreateNoti({ Title = "Skider Hub V4", Desc = "Not Valkyrie Helm or not Mirror Fractal", ShowTime = 5 })
 		task.wait(5)
 		return
@@ -3250,21 +5274,29 @@ function PullLeverV4()
 	if not doorUnlocked then
 		local progress = ReplicatedStorage.Remotes.CommF_:InvokeServer("RaceV4Progress", "Check")
 		if progress == 1 then
+			SetCuttayPullLeverStatusRuntime("Ancient One: begin V4 quest")
 			ReplicatedStorage.Remotes.CommF_:InvokeServer("RaceV4Progress", "Begin")
 			return
 		elseif progress == 2 then
+			SetCuttayPullLeverStatusRuntime("Ancient One: teleporting to Temple of Time")
 			-- Exception requested by the user: retain the original Fluent Temple teleport engine.
 			TeleportTempleOfTime()
 			return
 		elseif progress == 3 then
+			SetCuttayPullLeverStatusRuntime("Ancient One: continue V4 quest")
 			ReplicatedStorage.Remotes.CommF_:InvokeServer("RaceV4Progress", "Continue")
 			return
 		end
 
-		local mysticIsland = Workspace.Map:FindFirstChild("MysticIsland")
+		-- The API only supplies a candidate JobId. Mirage is real in this server
+		-- only after its map model or WorldOrigin location marker exists.
+		local mysticIsland = GetMysticIslandModel()
+		local mirageMarker = GetMirageLocationMarker()
 		if mysticIsland and CheckClockTime() == "Night" then
+			SetCuttayPullLeverStatusRuntime("Mirage confirmed in server: collecting Blue Gear")
 			CollectBlueGear()
 		elseif mysticIsland and CheckClockTime() ~= "Night" then
+			SetCuttayPullLeverStatusRuntime("Mirage confirmed in server: waiting for night / moon resonance")
 			if not GetHighestPoint() then
 				local dealer = DetectNpc("Advanced Fruit Dealer")
 				if dealer then
@@ -3277,12 +5309,28 @@ function PullLeverV4()
 			if target and (target.Position - localPlayer.Character.HumanoidRootPart.Position).Magnitude > 10 then
 				ToTarget(target)
 			end
-		elseif not mysticIsland and Settings["Hop Server [Trial Or Pull Lever]"] then
+		elseif mirageMarker then
+			-- The marker can replicate before the streamed island model. Move near it
+			-- so MysticIsland loads instead of immediately discarding a valid server.
+			SetCuttayPullLeverStatusRuntime("Mirage marker confirmed: waiting for MysticIsland map")
+			local root = localPlayer.Character and localPlayer.Character:FindFirstChild("HumanoidRootPart")
+			if root and mirageMarker:IsA("BasePart") and (root.Position - mirageMarker.Position).Magnitude > 300 then
+				ToTarget(mirageMarker.CFrame * CFrame.new(0, 100, 0))
+			end
+		elseif MirageMapLoadWaitRemaining() > 0 then
+			SetCuttayPullLeverStatusRuntime(string.format(
+				"verifying MysticIsland in current server (%ds)",
+				math.ceil(MirageMapLoadWaitRemaining())
+			))
+		elseif not IsMiragePresentInServer()
+            and (Settings["Hop Server [Trial Or Pull Lever]"] or getgenv().Mode == "CuttayV4") then
+			SetCuttayPullLeverStatusRuntime("MysticIsland not found after load check: searching API")
 			SpecialHop("Mirage")
 		end
 	else
 		local temple = GetTempleOfTime()
 		if not IsInTempleOfTime() then
+			SetCuttayPullLeverStatusRuntime("Temple Door unlocked: entering Temple of Time")
 			TeleportTempleOfTime()
 			return
 		end
@@ -3290,15 +5338,20 @@ function PullLeverV4()
 		local lever = temple.Lever
 		if lever.Lever.CFrame.Z > leverTargetCFrame.Z + count12 or lever.Lever.CFrame.Z < leverTargetCFrame.Z - count12 then
 			if (localPlayer.Character.HumanoidRootPart.Position - lever.Part.Position).Magnitude > 10 then
+				SetCuttayPullLeverStatusRuntime("tweening to Temple lever")
 				ToTarget(lever.Part.CFrame)
 			else
+				SetCuttayPullLeverStatusRuntime("activating Temple lever")
 				fireproximityprompt(lever.Prompt.ProximityPrompt, 1)
 			end
 		else
+			getgenv().CuttayLeverPulledVerified = true
+			SetCuttayPullLeverStatusRuntime("completed")
 			uiLibrary.CreateNoti({ Title = "Skider Hub V4", Desc = "Done Pull Lever", ShowTime = 5 })
-			task.wait(5)
+			return true
 		end
 	end
+	return false
 end
 
 function DetectNameMulti(player)
@@ -3470,7 +5523,7 @@ local function isHelperAccount()
     return isAlly == true or HelpWhitelist[myName] == true or HelpWhitelist[myDisplay] == true
 end
 
-do
+;(function()
     -- Giữ nguyên bộ điều phối từ backup, chỉ lấy số giây từ config OneClick/Main.
     local V3_COUNTDOWN      = math.max(1, tonumber(Settings["V3 Countdown"]) or 4)
     local V3_FILE_POLL      = 0.05
@@ -3979,10 +6032,13 @@ do
     end
 
     -- TRY ACTIVATE ABILITY
+    -- Isolate short-lived worker locals from the large TurnV3 coordinator scope.
+    ;(function()
     local activating = false
 
     local function tryActivateAbility()
         if activating then return false end
+        if getgenv().Mode == "CuttayV4" and getgenv().CuttayV4Phase ~= "V4" then return false end
         if not (isnight() and isfullmoon()) then return false end
 
         local ffaNow = false
@@ -4019,44 +6075,20 @@ do
             pcall(tryActivateAbility)
         end
     end)
+    end)()
 
     -- =========================================================
     -- HOP RANDOM SERVER VIA __ServerBrowser (sau khi xong trial / training)
     -- =========================================================
+    ;(function()
     local function hopRandomServer()
-        local sb = ReplicatedStorage:FindFirstChild("__ServerBrowser")
-            or ReplicatedStorage:WaitForChild("__ServerBrowser", 5)
-        if not sb then return false end
-
-        local servers = nil
-        for page = 1, 10 do
-            local ok, res = pcall(function()
-                return sb:InvokeServer("getServers", page) or sb:InvokeServer(page)
-            end)
-            if ok and type(res) == "table" and next(res) ~= nil then
-                servers = res
-                break
-            end
-        end
-
-        if not servers then return false end
-
-        local validList = {}
-        for jobId, data in pairs(servers) do
-            local jid = tostring(jobId or (type(data) == "table" and data.JobId) or "")
-            local count = tonumber(type(data) == "table" and (data.Count or data.Players or data.PlayerCount) or 0) or 0
-            if jid ~= "" and jid ~= tostring(game.JobId) and count > 0 and count <= 11 then
-                table.insert(validList, jid)
-            end
-        end
-
+        local validList = getOpenServers(11)
         if #validList > 0 then
-            local target = validList[math.random(1, #validList)]
+            local chosen = validList[math.random(1, #validList)]
+            local target = chosen.id
+            _hopTried[target] = true
             setStatus(string.format("Hop random -> %s...", target:sub(1, 8)))
-            pcall(function()
-                sb:InvokeServer("teleport", target)
-            end)
-            return true
+            return teleportViaServerBrowser(target, chosen.placeId)
         end
         return false
     end
@@ -4180,7 +6212,8 @@ do
         isUper and "MAIN" or (isAlly and "HELPER" or "OBSERVER"),
         tostring(FILE_SYNC_AVAILABLE)
     ))
-end
+    end)()
+end)()
 
 function TrialHuman()
 	if Workspace._WorldOrigin.Locations:FindFirstChild("Trial of Strength") then
@@ -4235,7 +6268,7 @@ function GetSeaBeastTrial()
 			and value7:FindFirstChild("HumanoidRootPart")
 			and (value7.HumanoidRootPart.Position - part2.Position).Magnitude <= 1500
 		then
-			if value7:FindFirstChild("Health") and value7.Health.Value > 0 then
+			if IsSeaBeastAlive(value7) then
 				return value7
 			end
 		end
@@ -4244,15 +6277,7 @@ function GetSeaBeastTrial()
 end
 
 function TeleportSeabeast2(seaBeast)
-	if not seaBeast:FindFirstChild("HumanoidRootPart") then return end
-	if
-		(Vector3.new(0, seaBeast.HumanoidRootPart.Position.Y, 0) - Vector3.new(0, -60, 0)).Magnitude
-		<= 175
-	then
-		ToTarget(seaBeast.HumanoidRootPart.CFrame * CFrame.new(0, 200, 50))
-	else
-		ToTarget(CFrame.new(seaBeast.HumanoidRootPart.Position.X, 140, seaBeast.HumanoidRootPart.Position.Z))
-	end
+	TeleportSeaEvents(seaBeast)
 end
 
 function DetectPlayerKillName()
@@ -4279,7 +6304,7 @@ function NameAttackTrial()
 	end
 end
 
-function CheckCDSkill(skillName)
+function CheckCDSkill(skillName, combatOnly, selectedSkills)
 	if not localPlayer.PlayerGui:FindFirstChild("Main") or not localPlayer.PlayerGui.Main:FindFirstChild("Skills") or not localPlayer.PlayerGui.Main.Skills:FindFirstChild(skillName) then
 		EquipTool(skillName)
 		return
@@ -4292,9 +6317,12 @@ function CheckCDSkill(skillName)
 				value7.Name ~= "Template"
 					and value7:FindFirstChild("Title")
 					and value7.Title.TextColor3 == Color3.new(1, 1, 1)
+					and (not combatOnly or not string.find(value7.Title.Text, "Transformation"))
+					and (not selectedSkills or selectedSkills[value7.Name])
 					and value7:FindFirstChild("Cooldown")
-					and (value7.Cooldown.Size == UDim2.new(0, 0, 1, -1)
-					or value7.Cooldown.Size == UDim2.new(1, 0, 1, -1))
+					and ((combatOnly and math.abs(value7.Cooldown.Size.X.Scale) <= 0.001 and math.abs(value7.Cooldown.Size.X.Offset) <= 1)
+                    or (not combatOnly and (value7.Cooldown.Size == UDim2.new(0, 0, 1, -1)
+                        or value7.Cooldown.Size == UDim2.new(1, 0, 1, -1))))
 			then
 				return value7
 			end
@@ -4416,7 +6444,7 @@ local function AttackTrialMob(mob, trialLocation)
 		EquipTool(NameWeapon(Settings["Select Weapon"] or "Melee"))
 		SizePart(mob)
 		local offset = Settings["Select Weapon"] == "Blox Fruit" and CFrame.new(-7, 20, 0) or CFrame.new(7, 20, 0)
-		ToTarget(mob.HumanoidRootPart.CFrame * offset)
+		TweenManager.FollowMob(mob, offset)
 		ClickM1(mob)
 		UsedualFlock()
 	end
@@ -4460,7 +6488,7 @@ local function RunGhoulTrial()
 				local offset = Settings["Select Weapon"] == "Blox Fruit"
 					and CFrame.new(-7, 20, 0)
 					or  CFrame.new(7, 20, 0)
-				ToTarget(mob.HumanoidRootPart.CFrame * offset)
+				TweenManager.FollowMob(mob, offset)
 				UsedualFlock()
 				ClickM1(mob)
 			until not IsMobAlive(mob)
@@ -4492,7 +6520,6 @@ end
 
 -- SKILL SPAM WORKER (port t\u1eeb piggyv4) - b\u1eadt/t\u1eaft qua _G.SHOULDSPAMSKILLS
 local _piggyValidTooltip = { Melee=true, ["Blox Fruit"]=true, Sword=true, Gun=true }
-local _piggyValidKey     = { Z=true, X=true, C=true, V=true, F=true }
 local _piggyFruits = {
 	["Buddha-Buddha"]=true,["T-Rex-T-Rex"]=true,["Dragon-Dragon"]=true,
 	["Yeti-Yeti"]=true,["Leopard-Leopard"]=true,["Venom-Venom"]=true,
@@ -4500,54 +6527,81 @@ local _piggyFruits = {
 	["Gas-Gas"]=true,["Portal-Portal"]=true,
 }
 local function _piggyGetWeapons()
-	local t = {}
-	for _, v in ipairs(localPlayer.Backpack:GetChildren()) do
-		if v:IsA("Tool") and _piggyValidTooltip[v.ToolTip] then table.insert(t, v) end
-	end
-	if localPlayer.Character then
-		for _, v in ipairs(localPlayer.Character:GetChildren()) do
-			if v:IsA("Tool") and _piggyValidTooltip[v.ToolTip] then table.insert(t, v) end
+	local found = {}
+	local function scan(container)
+		for _, tool in ipairs(container and container:GetChildren() or {}) do
+			if tool:IsA("Tool") and _piggyValidTooltip[tool.ToolTip]
+				and not found[tool.ToolTip]
+			then
+				found[tool.ToolTip] = tool
+			end
 		end
 	end
-	return t
+	-- Keep the equipped tool first when possible, then fill missing categories
+	-- from Backpack. Only one tool per category avoids cycling every stored item.
+	scan(localPlayer.Character)
+	scan(localPlayer.Backpack)
+	local weapons = {}
+	for _, toolType in ipairs({"Melee", "Sword", "Blox Fruit", "Gun"}) do
+		if found[toolType] then table.insert(weapons, found[toolType]) end
+	end
+	return weapons
 end
 _G.SHOULDSPAMSKILLS = false
-task.spawn(function()
-	while task.wait(0.05) do
+getgenv().FishmanSkillWorkerGeneration = (getgenv().FishmanSkillWorkerGeneration or 0) + 1
+task.spawn(function(workerGeneration)
+	while getgenv().FishmanSkillWorkerGeneration == workerGeneration and task.wait(0.05) do
 		if not _G.SHOULDSPAMSKILLS then continue end
+        if not IsSeaBeastAlive(getgenv().SeaBeastCombatTarget) then
+            StopSeaBeastCombat()
+            continue
+        end
 		local skillsUI = localPlayer.PlayerGui
 			and localPlayer.PlayerGui:FindFirstChild("Main")
 			and localPlayer.PlayerGui.Main:FindFirstChild("Skills")
 		if not skillsUI then continue end
-		local weapons = _piggyGetWeapons()
-		for _, v in ipairs(weapons) do
-			if not skillsUI:FindFirstChild(v.Name) then pcall(EquipTool, v.Name) end
-		end
-		for _, v in ipairs(weapons) do
+		for _, v in ipairs(_piggyGetWeapons()) do
 			if not _G.SHOULDSPAMSKILLS then break end
 			if localPlayer.Character and not localPlayer.Character:FindFirstChild(v.Name) then
-				pcall(EquipTool, v.Name)
+                pcall(EquipTool, v.Name, true)
+				-- Equipping and building the Skills frame are asynchronous. Without
+				-- this small confirmation window only the original Melee UI is seen.
+                for _ = 1, 12 do
+                    if not _G.SHOULDSPAMSKILLS then break end
+                    if v.Parent == localPlayer.Character and skillsUI:FindFirstChild(v.Name) then break end
+					task.wait(0.05)
+				end
 			end
 			local ui = skillsUI:FindFirstChild(v.Name)
-			if not ui then continue end
-			for _, slot in ipairs(ui:GetChildren()) do
-				if not _piggyValidKey[slot.Name] then continue end
+            if not ui or v.Parent ~= localPlayer.Character then continue end
+			for _, key in ipairs({"Z", "X", "C", "V", "F"}) do
+				if not _G.SHOULDSPAMSKILLS then break end
+                if v.Parent ~= localPlayer.Character or not IsSeaBeastAlive(getgenv().SeaBeastCombatTarget) then break end
+				local slot = ui:FindFirstChild(key)
+				if not slot then continue end
 				local cd    = slot:FindFirstChild("Cooldown")
 				local title = slot:FindFirstChild("Title")
 				if not cd or not title then continue end
 				if title.TextColor3 ~= Color3.new(1,1,1) then continue end
-				if cd.Size ~= UDim2.new(0,0,1,-1) then continue end
+                if math.abs(cd.Size.X.Scale) > 0.001 or math.abs(cd.Size.X.Offset) > 1 then continue end
 				if slot.Name == "V" and _piggyFruits[ui.Name] then continue end
-				VirtualInputManager:SendKeyEvent(true,  slot.Name, false, game)
-				task.wait(0.05)
-				VirtualInputManager:SendKeyEvent(false, slot.Name, false, game)
-				task.wait(0.5)
+                local keyCode = Enum.KeyCode[slot.Name]
+                local pressed = pcall(function()
+                    VirtualInputManager:SendKeyEvent(true, keyCode, false, game)
+                end)
+                if pressed then task.wait(0.12) end
+                pcall(function()
+                    VirtualInputManager:SendKeyEvent(false, keyCode, false, game)
+                end)
+				task.wait(0.08)
 			end
+			task.wait(0.05)
 		end
 	end
-end)
+end, getgenv().FishmanSkillWorkerGeneration)
 
 local function RunFishmanTrial()
+    if not EnsureSharkmanKarate() then return end
 	local locations = Workspace:FindFirstChild("_WorldOrigin") and Workspace._WorldOrigin:FindFirstChild("Locations")
 	local trial = locations and locations:FindFirstChild("Trial of Water")
 	if not trial then return end
@@ -4569,17 +6623,22 @@ local function RunFishmanTrial()
 	local seaBeast = GetSeaBeastTrial()
 	repeat
 		task.wait()
-		if seaBeast and IsMobAlive(seaBeast) then
+		if IsSeaBeastAlive(seaBeast) then
+			getgenv().SeaBeastCombatTarget = seaBeast
+			local seaRoot = seaBeast:FindFirstChild("HumanoidRootPart")
+			if seaRoot then
+				local predicted = seaRoot.Position + seaRoot.AssemblyLinearVelocity * 0.15
+				getgenv().AimPos = CFrame.new(predicted)
+			end
 			TeleportSeabeast2(seaBeast)
-			ClickM1(seaBeast)
 			_G.SHOULDSPAMSKILLS = true
 		else
-			_G.SHOULDSPAMSKILLS = false
+            StopSeaBeastCombat()
 			seaBeast = GetSeaBeastTrial()
 		end
 	until not isTimerActive()
 
-	_G.SHOULDSPAMSKILLS = false
+    StopSeaBeastCombat()
 end
 
 local function ResolveMinkTrialGoal()
@@ -4674,17 +6733,24 @@ function AutoTrialV4()
 		return
 	end
 
+    local data = localPlayer:FindFirstChild("Data")
+    local race = data and data:FindFirstChild("Race")
+    if race and (race.Value == "Fishman" or race.Value == "Shark")
+        and not EnsureSharkmanKarate() then return end
+
 	local clockTime = Lighting.ClockTime
 	local moon = CheckMoon()
+	local legacyTrialHop = getgenv().Mode ~= "CuttayV4"
+		and Settings["Hop Server [Trial Or Pull Lever]"] == true
 	if (moon == "Full Moon" and not (clockTime > 5 and clockTime < 12) or moon == "Next Night")
-		and Settings["Hop Server [Trial Or Pull Lever]"]
+		and legacyTrialHop
 	then
 		if getgenv().TurnOffHOPSVPullAndTrial then
 			local toggle = getgenv().TurnOffHOPSVPullAndTrial
 			if toggle.SetValue then toggle:SetValue(false) elseif toggle.SetStage then toggle:SetStage(false) end
 		end
 		task.wait(3)
-	elseif Settings["Hop Server [Trial Or Pull Lever]"] then
+	elseif legacyTrialHop then
 		if not ((myTrialCompleted or postTrialHopDone) and Settings["Hop After Trial"] == false) then
 			HopServer()
 			return
@@ -4807,7 +6873,10 @@ end
 -- 6. FLUENT UI BUILDING (Tabs, Sections, Toggles, Dropdowns, Buttons)
 -- HideUI mode: toàn bộ block này bị bỏ qua, chỉ chạy automation worker
 --------------------------------------------------------------------------------
-if not _HIDE_UI then
+-- Keep the complete Fluent builder in its own function scope. Executors that use
+-- an older Luau compiler only allow 200 active locals per function; leaving this
+-- UI block in the main chunk makes compilation fail around formatMultiDefault.
+local function BuildFluentUI()
 
 -- ==============================================================================
 -- STATUS & SERVER LOGIC & HELPERS
@@ -4923,10 +6992,7 @@ local function GetTimeEndFullmoon()
 end
 
 local function CheckMirageIsland()
-    local loc = workspace:FindFirstChild("_WorldOrigin") and workspace._WorldOrigin:FindFirstChild("Locations")
-    local mirage = (loc and (loc:FindFirstChild("Mirage Island") or loc:FindFirstChild("Mystic Island")))
-        or (workspace:FindFirstChild("Map") and workspace.Map:FindFirstChild("MysticIsland"))
-    return mirage ~= nil
+    return IsMiragePresentInServer()
 end
 
 local function GetAncientOneStatus()
@@ -5013,7 +7079,7 @@ local function HopServerLessPlayer()
                     })
                 end
             end)
-            teleportViaServerBrowser(chosen.id)
+            teleportViaServerBrowser(chosen.id, chosen.placeId)
             return true
         else
             HopServer()
@@ -5272,22 +7338,6 @@ Tabs.RaceNormal:AddToggle("HopServerGetGhoul", {
 -- [[ TAB: RACE V4 ]]
 local RaceV4Section = Tabs.RaceV4:AddSection("Race V4")
 
-Tabs.RaceV4:AddToggle("NoFrog", {
-    Title = "No Fog",
-    Default = Settings["No Frog"] or false,
-    Callback = function(enabled)
-        SaveSettings("No Frog", enabled)
-        if enabled then
-            Lighting.FogEnd = 100000
-            for unusedIndex, child in pairs(Lighting:GetDescendants()) do
-                if child:IsA("Atmosphere") then
-                    child:Destroy()
-                end
-            end
-        end
-    end
-})
-
 Tabs.RaceV4:AddToggle("TeleportAcientClock", {
     Title = "Teleport Acient Clock",
     Default = Settings["Teleport Acient Clock"] or false,
@@ -5525,8 +7575,9 @@ Tabs.KillTrial:AddToggle("JustUseSkillWhenPlayerActiveKen", {
 local function ExportConfigTableString()
     local configKeysOrder = {
         { key = "Select Team", default = (localPlayer.Team and localPlayer.Team.Name) or "Marines" },
-        { key = "No Frog", default = false },
         { key = "Select Weapon", default = "Melee" },
+        { key = "LockRace", default = false },
+        { key = "Roll Race Helper", default = false },
         { key = "Auto Upgrade Race V2-V3", default = false },
         { key = "Auto Get Cyborg", default = false },
         { key = "Auto Get Fully Cyborg", default = false },
@@ -5534,8 +7585,9 @@ local function ExportConfigTableString()
         { key = "Auto Get Ghoul", default = false },
         { key = "Hop Server Get Ghoul", default = false },
         { key = "Teleport Acient Clock", default = false },
-        { key = "Auto Pull Lever", default = true },
+        { key = "Auto Pull Lever V4", default = false },
         { key = "Auto Buy Gear", default = true },
+        { key = "LockFragment", default = "0" },
         { key = "Select Gear V4", default = "Omega" },
         { key = "Auto Choose Gears", default = true },
         { key = "Auto Finish Train Quest", default = true },
@@ -5580,6 +7632,12 @@ local function ExportConfigTableString()
             table.insert(lines, prefix .. spacing .. "= " .. tostring(val) .. ",")
         elseif type(val) == "string" then
             table.insert(lines, prefix .. spacing .. '= "' .. tostring(val) .. '",')
+        elseif type(val) == "table" and k == "LockRace" then
+            local races = {}
+            for _, race in ipairs(val) do
+                table.insert(races, string.format("%q", tostring(race)))
+            end
+            table.insert(lines, prefix .. spacing .. "= {" .. table.concat(races, ", ") .. (#races > 0 and "," or "") .. "},")
         elseif type(val) == "table" then
             local list = {}
             for _, subVal in pairs(val) do
@@ -5605,10 +7663,12 @@ end
 
 local function ExportOneClickV4ConfigString()
     local cfg = getgenv().JoinV4Config or {}
+	local exportMode = getgenv().Mode == "CuttayV4" and "CuttayV4" or "OneClickV4"
     local lines = {
-        'repeat task.wait() until game:IsLoaded() and game:GetService("Players").LocalPlayer and game:GetService("Players").LocalPlayer:FindFirstChild("DataLoaded")',
+        'repeat task.wait() until game:IsLoaded() and game:GetService("Players").LocalPlayer',
         "",
-        'getgenv().Mode = "OneClickV4"',
+        'getgenv().Mode = "' .. exportMode .. '"',
+        'getgenv().ChooseTeam = ' .. string.format("%q", Settings["Select Team"] or "Marines"),
         "",
         "getgenv().JoinV4Config = {",
     }
@@ -5619,6 +7679,24 @@ local function ExportOneClickV4ConfigString()
     end
     if hopAfterTrial == nil then hopAfterTrial = true end
     table.insert(lines, '    ["Hop After Trial"] = ' .. (hopAfterTrial == true and "true" or "false") .. ",")
+    local lockRace = cfg["LockRace"]
+    if type(lockRace) == "table" then
+        local races = {}
+        for _, race in ipairs(lockRace) do table.insert(races, string.format("%q", tostring(race))) end
+        table.insert(lines, '    ["LockRace"] = {' .. table.concat(races, ", ") .. (#races > 0 and "," or "") .. "},")
+    elseif type(lockRace) == "string" and lockRace ~= "" then
+        table.insert(lines, string.format('    ["LockRace"] = %q,', lockRace))
+    else
+        table.insert(lines, '    ["LockRace"] = false,')
+    end
+    if exportMode ~= "CuttayV4" then
+        table.insert(lines, '    ["Roll Race Helper"] = ' .. (cfg["Roll Race Helper"] == true and "true" or "false") .. ",")
+    end
+    table.insert(lines, string.format('    ["LockFragment"] = %q,', tostring(cfg["LockFragment"] or "0")))
+	if exportMode == "CuttayV4" then
+		table.insert(lines, '    ["Roll Race Helper"] = ' .. (cfg["Roll Race Helper"] == true and "true" or "false") .. ",")
+	end
+	if exportMode == "CuttayV4" then table.insert(lines, '    ["HideUI"] = true,') end
     table.insert(lines, '    ["Helper"] = {')
 
     for _, group in ipairs(cfg["Helper"] or {}) do
@@ -5643,7 +7721,7 @@ local function ExportOneClickV4ConfigString()
 end
 
 local function ExportActiveConfigString()
-    if getgenv().Mode == "OneClickV4" then
+    if getgenv().Mode == "OneClickV4" or getgenv().Mode == "CuttayV4" then
         return ExportOneClickV4ConfigString()
     end
     return ExportConfigTableString()
@@ -5653,7 +7731,7 @@ local ConfigSection = Tabs.Settings:AddSection("Configuration")
 
 Tabs.Settings:AddButton({
     Title = "Copy Setting",
-    Description = "Copy the active Main or OneClickV4 config",
+    Description = "Copy the active Main, OneClickV4 or CuttayV4 config",
     Callback = function()
         local configStr = ExportActiveConfigString()
         local copyFn = setclipboard or toclipboard or (Clipboard and Clipboard.set) or (syn and syn.write_clipboard)
@@ -5747,7 +7825,7 @@ Tabs.Settings:AddToggle("BringMob", {
 
 Tabs.Settings:AddSlider("BringMobCount", {
     Title = "Bring Mob Count",
-    Default = Settings["Bring Mob Count"] or 2,
+    Default = Settings["Bring Mob Count"] or 6,
     Min = 2,
     Max = 6,
     Rounding = 0,
@@ -5762,7 +7840,11 @@ InterfaceManager:BuildInterfaceSection(Tabs.Settings)
 
 Window:SelectTab(1)
 
-end -- end if not _HIDE_UI (section 6 UI building)
+end -- BuildFluentUI
+
+if not _HIDE_UI then
+    BuildFluentUI()
+end
 
 --------------------------------------------------------------------------------
 -- 7. WORKER LOOPS (Preserved and complete)
@@ -5778,24 +7860,473 @@ task.spawn(function()
     end
 end)
 
--- Worker: Auto Click (Continuous Fast Attack for Melee / Sword)
-task.spawn(function()
-    while task.wait() do
-        if Settings["Auto Click"] then
-            pcall(function()
-                local fruitName = NameWeapon("Blox Fruit")
-                if fruitName and localPlayer.Character and localPlayer.Character:FindFirstChild(fruitName) then
-                    local hits = AttackAOE(80, true)
-                    if hits then
-                        getgenv().UseFruitM1(hits[1][1])
-                    end
-                else
-                    getgenv().AttackFunctionnhungSuperTrial()
-                end
-            end)
+--------------------------------------------------------------------------------
+-- CUTTAY V4 MODE: race/resource/progression state machine
+--------------------------------------------------------------------------------
+;(function()
+local CUTTAY_NORMAL_RACES = { Human = true, Mink = true, Fishman = true, Skypiea = true }
+local CUTTAY_KNOWN_RACES = { Human = true, Mink = true, Fishman = true, Skypiea = true, Cyborg = true, Ghoul = true }
+local CUTTAY_BONE_MOBS = { "Reborn Skeleton", "Demonic Soul", "Living Zombie", "Posessed Mummy" }
+local cuttayBoneSpawnCursor = 0
+
+function CuttayNormalizeRace(value)
+    local race = tostring(value or ""):gsub("^%s+", ""):gsub("%s+$", "")
+    local aliases = {
+        shark = "Fishman", fishman = "Fishman", angel = "Skypiea", skypiea = "Skypiea",
+        human = "Human", mink = "Mink", rabbit = "Mink", cyborg = "Cyborg", ghoul = "Ghoul",
+    }
+    return aliases[race:lower()] or race
+end
+
+function CuttayDisplayRace(value)
+    local race = CuttayNormalizeRace(value)
+    return race == "Fishman" and "Shark" or race
+end
+
+local function CuttayParseRaceList()
+    local cfg = getgenv().JoinV4Config or {}
+    local result, seen = {}, {}
+    local function add(raw)
+        if type(raw) ~= "string" then return end
+        for token in raw:gmatch("[^,]+") do
+            local race = CuttayNormalizeRace(token)
+            if CUTTAY_KNOWN_RACES[race] and not seen[race] then
+                seen[race] = true
+                table.insert(result, race)
+            end
         end
     end
-end)
+    local lockRace = cfg["LockRace"]
+    if type(lockRace) == "table" then
+        for key, value in pairs(lockRace) do
+            if type(key) == "string" and value == true then add(key) else add(value) end
+        end
+    else
+        add(lockRace)
+    end
+    -- Also accepts the loose Lua form: ["LockRace"]="Skypiea", "Human", "Mink".
+    for key, value in pairs(cfg) do
+        if type(key) == "number" then add(value) end
+    end
+    if #result == 0 then table.insert(result, "Skypiea") end
+    return result
+end
+
+local function CuttayResolveRole()
+    local cfg = getgenv().JoinV4Config or {}
+    local username = localPlayer.Name
+    for groupIndex, group in ipairs(cfg["Helper"] or {}) do
+        if type(group) == "table" then
+            for slot, rawName in ipairs(group) do
+                if tostring(rawName):gsub("^%s+", ""):gsub("%s+$", "") == username then
+					local role = slot == 1 and "Helper FM" or ("Helper " .. tostring(slot))
+					return role, tostring((cfg["Note"] or {})[groupIndex] or ("group" .. groupIndex)), slot, groupIndex
+                end
+            end
+        end
+    end
+    return "Main", "Assigning...", 0, 0
+end
+
+local CUTTAY_RACES = CuttayParseRaceList()
+local CUTTAY_ROLE, CUTTAY_GROUP, CUTTAY_HELPER_SLOT, CUTTAY_GROUP_INDEX = CuttayResolveRole()
+getgenv().CuttayV4Role = CUTTAY_ROLE
+getgenv().CuttayV4Group = CUTTAY_GROUP
+getgenv().CuttayV4HelperSlot = CUTTAY_HELPER_SLOT
+getgenv().CuttayV4GroupIndex = CUTTAY_GROUP_INDEX
+getgenv().CuttayV4Phase = getgenv().Mode == "CuttayV4" and "STARTING" or "DISABLED"
+getgenv().CuttayV4Status = getgenv().Mode == "CuttayV4" and "Starting CuttayV4..." or "Disabled"
+getgenv().CuttayPullLeverStatus = getgenv().CuttayPullLeverStatus or "Not started"
+getgenv().CuttayV4TargetRace = nil
+getgenv().CuttayV4MainRace = getgenv().CuttayV4MainRace or CUTTAY_RACES[1]
+getgenv().CuttayResourceFarmActive = false
+getgenv().CuttayV4RaceComplete = false
+
+local function CuttaySetStatus(phase, text)
+    getgenv().CuttayV4Phase = phase
+    getgenv().CuttayV4Status = tostring(text or phase)
+end
+
+local function CuttayCurrentFragments()
+    local value = 0
+    pcall(function() value = tonumber(localPlayer.Data.Fragments.Value) or 0 end)
+    return value
+end
+
+local function CuttayCurrentBeli()
+    local value = 0
+    pcall(function() value = tonumber(localPlayer.Data.Beli.Value) or 0 end)
+    return value
+end
+
+local CUTTAY_STATE_FOLDER = "SkiderV4/CuttayV4"
+local CUTTAY_STATE_FILE = CUTTAY_STATE_FOLDER .. "/" .. localPlayer.Name .. ".json"
+local cuttayCompletedRaces = {}
+
+local function CuttayLoadState()
+    if not (isfile and readfile and isfile(CUTTAY_STATE_FILE)) then return end
+    local ok, decoded = pcall(function() return HttpService:JSONDecode(readfile(CUTTAY_STATE_FILE)) end)
+    if ok and type(decoded) == "table" and type(decoded.CompletedRaces) == "table" then
+        for race, completed in pairs(decoded.CompletedRaces) do
+            if completed == true then cuttayCompletedRaces[CuttayNormalizeRace(race)] = true end
+        end
+    end
+end
+
+local function CuttaySaveState()
+    if not writefile then return end
+    pcall(function()
+        if makefolder and isfolder then
+            if not isfolder("SkiderV4") then makefolder("SkiderV4") end
+            if not isfolder(CUTTAY_STATE_FOLDER) then makefolder(CUTTAY_STATE_FOLDER) end
+        end
+        writefile(CUTTAY_STATE_FILE, HttpService:JSONEncode({ CompletedRaces = cuttayCompletedRaces }))
+    end)
+end
+CuttayLoadState()
+
+local function CuttayMainTargetRace()
+    for _, race in ipairs(CUTTAY_RACES) do
+        if not cuttayCompletedRaces[race] then return race end
+    end
+    return nil
+end
+
+local function CuttayHelperTargetRace(mainRace)
+    mainRace = CuttayNormalizeRace(mainRace or CUTTAY_RACES[1])
+    local helperOne, helperTwo = "Human", "Mink"
+    if mainRace == "Human" then
+        helperOne, helperTwo = "Skypiea", "Mink"
+    elseif mainRace == "Mink" then
+        helperOne, helperTwo = "Human", "Skypiea"
+    end
+    return CUTTAY_HELPER_SLOT == 2 and helperTwo or helperOne
+end
+
+local function CuttayTargetRace()
+    if CUTTAY_HELPER_SLOT > 0 then
+		if (getgenv().JoinV4Config or {})["Roll Race Helper"] ~= true then
+			return CuttayNormalizeRace(localPlayer.Data.Race.Value)
+		end
+        return CuttayHelperTargetRace(getgenv().CuttayV4MainRace)
+    end
+    return CuttayMainTargetRace()
+end
+
+local function CuttayIsRaceFullGear()
+    local code, progress
+    local ok = pcall(function()
+        code, progress = ReplicatedStorage.Remotes.CommF_:InvokeServer("UpgradeRace", "Check")
+    end)
+    if ok then
+        if tonumber(code) == 5 then return true end
+        if tonumber(code) == 8 and (10 - (tonumber(progress) or 0)) <= 5 then return true end
+    end
+    local clockOk, clock = pcall(function()
+        return ReplicatedStorage.Remotes.CommF_:InvokeServer("TempleClock", "Check")
+    end)
+    return clockOk and type(clock) == "table" and tonumber(clock.RaceLevel) and tonumber(clock.RaceLevel) >= 6
+end
+
+function CuttayIsLeverPulled()
+    local cacheName = "cuttay_v4_lever_" .. tostring(localPlayer.UserId) .. ".txt"
+
+	local function markVerified(source)
+		getgenv().CuttayLeverPulledVerified = true
+		getgenv().CuttayLeverPulledSource = tostring(source or "verified")
+		pcall(function()
+			if type(writefile) == "function" then writefile(cacheName, "true") end
+		end)
+		return true
+	end
+
+	if getgenv().CuttayLeverPulledVerified == true then return true end
+	if localPlayer.Character and localPlayer.Character:FindFirstChild("RaceTransformed") then
+		return markVerified("RaceTransformed")
+	end
+	local cached = false
+	pcall(function()
+		cached = type(isfile) == "function" and type(readfile) == "function"
+			and isfile(cacheName) and readfile(cacheName) == "true"
+	end)
+	if cached then return markVerified("saved account state") end
+
+	-- TempleClock only returns a usable table after the account has access to
+	-- post-lever V4 progression. This survives server changes and does not rely
+	-- on the streamed lever model.
+	local clockOk, clockState = pcall(function()
+		return ReplicatedStorage.Remotes.CommF_:InvokeServer("TempleClock", "Check")
+	end)
+	if clockOk and type(clockState) == "table"
+        and (tonumber(clockState.RaceLevel) or 0) >= 1 then
+		return markVerified("TempleClock")
+	end
+
+	-- UpgradeRace numeric states are Ancient One states reached after the lever:
+	-- 0=ready for trial; 1..8=training/gear/completed states. A fresh pre-lever
+	-- V3 account does not expose one of these numeric states.
+	local upgradeOk, upgradeCode = pcall(function()
+		return ReplicatedStorage.Remotes.CommF_:InvokeServer("UpgradeRace", "Check")
+	end)
+	upgradeCode = upgradeOk and tonumber(upgradeCode) or nil
+	if upgradeCode and upgradeCode >= 0 and upgradeCode <= 8 then
+		return markVerified("UpgradeRace:" .. tostring(upgradeCode))
+	end
+
+	-- Read the replicated lever even outside Temple; do not travel just to check it.
+	local map = Workspace:FindFirstChild("Map")
+	local stash = ReplicatedStorage:FindFirstChild("MapStash")
+	local temple = (map and map:FindFirstChild("Temple of Time")) or (stash and stash:FindFirstChild("Temple of Time"))
+	local leverModel = temple and temple:FindFirstChild("Lever")
+	local leverPart = leverModel and (leverModel:FindFirstChild("Lever") or leverModel:FindFirstChild("Part"))
+    if leverPart then
+        if math.abs(leverPart.CFrame.Z - leverTargetCFrame.Z) <= count12 then
+            return markVerified("physical lever")
+        end
+        return false
+    end
+    local doorOk, door = pcall(function()
+        return ReplicatedStorage.Remotes.CommF_:InvokeServer("CheckTempleDoor")
+    end)
+    if doorOk and door == false then return false end
+    -- An unlocked door alone does not prove that the lever still needs pulling.
+    getgenv().CuttayLeverPulledSource = "unconfirmed: clock=" .. tostring(clockState) .. "; upgrade=" .. tostring(upgradeCode) .. "; door=" .. tostring(door)
+    return nil
+end
+
+local function CuttaySetV4ProgressStatus()
+	local code, progress, cost
+	local ok = pcall(function()
+		code, progress, cost = ReplicatedStorage.Remotes.CommF_:InvokeServer("UpgradeRace", "Check")
+	end)
+	if not ok then
+		CuttaySetStatus("V4", "Ready: checking V4 progress")
+	elseif code == 0 then
+		CuttaySetStatus("V4", "Ready: waiting for trial")
+	elseif code == 1 or code == 3 then
+		CuttaySetStatus("V4", "Training: " .. tostring(currentTrainingStatus or "race quest in progress"))
+	elseif code == 2 or code == 4 or code == 7 then
+		CuttaySetStatus("V4", "Prepare for upgrading V4: buy gear " .. tostring(cost or "?") .. " fragments")
+	elseif code == 6 then
+		CuttaySetStatus("V4", "Training: " .. tostring(math.max(0, 3 - ((tonumber(progress) or 2) - 2)))
+			.. " sessions left | " .. tostring(currentTrainingStatus or "running"))
+	elseif code == 8 then
+		CuttaySetStatus("V4", "Training: mastery " .. tostring(math.max(0, 10 - (tonumber(progress) or 0)))
+			.. " left | " .. tostring(currentTrainingStatus or "running"))
+	else
+		CuttaySetStatus("V4", "Ready: trial / training / upgrade V4")
+	end
+end
+
+local function CuttayMoveToBoneSpawn()
+    local matches = {}
+    local origin = Workspace:FindFirstChild("_WorldOrigin")
+    local spawns = origin and origin:FindFirstChild("EnemySpawns")
+    for _, spawnPart in ipairs(spawns and spawns:GetChildren() or {}) do
+        local cleanName = tostring(spawnPart.Name):gsub(" %p?Lv%.? %d+%p?", "")
+        if spawnPart:IsA("BasePart") and table.find(CUTTAY_BONE_MOBS, cleanName) then
+            table.insert(matches, spawnPart)
+        end
+    end
+    table.sort(matches, function(a, b) return a.Name < b.Name end)
+    if #matches == 0 then
+        ToTarget(CFrame.new(-9515.75, 172.104858, 6078.46533))
+        return
+    end
+    cuttayBoneSpawnCursor = cuttayBoneSpawnCursor % #matches + 1
+    ToTarget(matches[cuttayBoneSpawnCursor].CFrame * CFrame.new(0, 60, 0))
+end
+
+local function CuttayFarmBeliStep(requiredBeli)
+    getgenv().CuttayResourceFarmActive = true
+    CuttaySetStatus("FARM_BELI", string.format("Farm Bone for Beli: %s/%s", CuttayCurrentBeli(), requiredBeli))
+    if not IsSea3ForTyrant() then
+        ReplicatedStorage.Remotes.CommF_:InvokeServer("TravelZou")
+        task.wait(3)
+        return
+    end
+    if CheckCountItem("Bones", 50) then
+        ReplicatedStorage.Remotes.CommF_:InvokeServer("Bones", "Buy", 1, 1)
+        task.wait(0.5)
+        return
+    end
+    local mob = DetectMob(CUTTAY_BONE_MOBS)
+    if mob then
+        SizePart(mob)
+        BringMob(mob)
+        UsedualFlock()
+        ClickM1(mob)
+        getgenv().AimPos = mob.HumanoidRootPart.CFrame
+        TweenManager.FollowMob(mob, CFrame.new(7, 20, 0))
+    else
+        CuttayMoveToBoneSpawn()
+    end
+end
+
+local function CuttayAcquireRace(targetRace)
+    local currentRace = CuttayNormalizeRace(localPlayer.Data.Race.Value)
+    if currentRace == targetRace then return true end
+
+    CuttaySetStatus("GET_RACE", "Lock Race: " .. CuttayDisplayRace(targetRace))
+    if targetRace == "Cyborg" then
+        getgenv().CuttayCyborgStatusReporter = function(message)
+            CuttaySetStatus("GET_RACE", message)
+        end
+        local previousGet, previousFull = Settings["Auto Get Cyborg"], Settings["Auto Get Fully Cyborg"]
+        Settings["Auto Get Cyborg"] = true
+        Settings["Auto Get Fully Cyborg"] = true
+        local ok, err = pcall(GetCyborg)
+        Settings["Auto Get Cyborg"] = previousGet
+        Settings["Auto Get Fully Cyborg"] = previousFull
+        if not ok then
+            CuttaySetStatus("ERROR", "Get Cyborg: " .. tostring(err))
+            warn("[Get Cyborg] " .. tostring(err))
+        end
+        return localPlayer.Data.Race.Value == "Cyborg"
+    elseif targetRace == "Ghoul" then
+            local previousGet, previousHop = Settings["Auto Get Ghoul"], Settings["Hop Server Get Ghoul"]
+            Settings["Auto Get Ghoul"] = true
+            Settings["Hop Server Get Ghoul"] = true
+            local ok, err = pcall(GetRaceGhoul)
+            Settings["Auto Get Ghoul"] = previousGet
+            Settings["Hop Server Get Ghoul"] = previousHop
+            if not ok then
+                CuttaySetStatus("ERROR", "Get Ghoul: " .. tostring(err))
+                warn("[Get Ghoul] " .. tostring(err))
+            end
+        return localPlayer.Data.Race.Value == "Ghoul"
+    end
+
+    local fragments = CuttayCurrentFragments()
+    if fragments < 3000 then
+        CuttaySetStatus("FARM_FRAGMENT", "Farm Tyrant for race reroll: " .. fragments .. "/3000")
+        RequestFragmentFarm(3000)
+        return false
+    end
+    ReplicatedStorage.Remotes.CommF_:InvokeServer("BlackbeardReward", "Reroll", "2")
+    task.wait(5)
+    return false
+end
+
+local function CuttayRunStep()
+    local targetRace = CuttayTargetRace()
+    getgenv().CuttayV4TargetRace = targetRace and CuttayDisplayRace(targetRace) or "Completed"
+    if CUTTAY_HELPER_SLOT == 0 then
+        getgenv().CuttayV4MainRace = targetRace
+    end
+    if not targetRace then
+        getgenv().CuttayResourceFarmActive = false
+        CuttaySetStatus("COMPLETE", "All configured races completed")
+        return
+    end
+
+    if getgenv().TyrantFragmentFarmActive then
+        CuttaySetStatus("FARM_FRAGMENT", "Farm Tyrant: " .. tostring(getgenv().TyrantFragmentStatus or "running"))
+        return
+    end
+
+    if CuttayNormalizeRace(localPlayer.Data.Race.Value) ~= targetRace then
+        getgenv().CuttayResourceFarmActive = false
+        CuttayAcquireRace(targetRace)
+        return
+    end
+    if not ExitCursedShipForGhoul() then return end
+
+    if CuttayIsRaceFullGear() then
+        getgenv().CuttayResourceFarmActive = false
+		getgenv().CuttayV4RaceComplete = true
+        if CUTTAY_HELPER_SLOT == 0 then
+            cuttayCompletedRaces[targetRace] = true
+            CuttaySaveState()
+            CuttaySetStatus("READY", "Full gear " .. CuttayDisplayRace(targetRace) .. " - selecting next race")
+        else
+			CuttaySetStatus("V4", "Ready: full gear - helping main")
+        end
+        return
+    end
+	getgenv().CuttayV4RaceComplete = false
+
+    local raceStage = CheckRace()
+    if raceStage == " V1" or raceStage == " V2" then
+        local requiredBeli = raceStage == " V1" and 500000 or 2000000
+        if CuttayCurrentBeli() < requiredBeli then
+            CuttayFarmBeliStep(requiredBeli)
+            return
+        end
+        getgenv().CuttayResourceFarmActive = false
+        CuttaySetStatus("GET_V3", "Upgrade " .. CuttayDisplayRace(targetRace) .. raceStage .. " to V3")
+        Settings["Auto Upgrade Race V2-V3"] = true
+        local upgradeOk, upgradeResult = pcall(UpgradeRaceV2AndV3)
+        Settings["Auto Upgrade Race V2-V3"] = false
+        if not upgradeOk then
+            local message = "Race V2-V3 error: " .. tostring(upgradeResult)
+            CuttaySetStatus("ERROR", message)
+            warn("[Race V2-V3] " .. message)
+            task.wait(1)
+        end
+        return
+    end
+
+    getgenv().CuttayResourceFarmActive = false
+
+	-- V3 is completed in Sea 2. Move to Sea 3 before reading Temple/lever/V4
+	-- state; Ancient One responses outside Sea 3 can otherwise mask this gate.
+	if not GoToSea(getgenv().CheckPlaceId) then
+		CuttaySetStatus("TRAVEL_SEA3", "V3 complete: traveling to Sea 3 to check / pull lever")
+		return
+	end
+
+    local leverState = CuttayIsLeverPulled()
+    if leverState == nil then
+        CuttaySetStatus("CHECK_LEVER", "Checking lever state; waiting for server data")
+        return
+    elseif leverState == false then
+		if getgenv().CuttayV4Phase ~= "PULL_LEVER" then
+			SetCuttayPullLeverStatusRuntime("V3 complete: checking Temple lever before Ancient One")
+		else
+			SetCuttayPullLeverStatusRuntime(getgenv().CuttayPullLeverStatus)
+		end
+		local pullOk, pulled = pcall(PullLeverV4)
+		if pullOk and pulled == true then
+			getgenv().CuttayLeverPulledVerified = true
+			SetCuttayPullLeverStatusRuntime("Temple lever pulled successfully")
+		elseif not pullOk then
+			SetCuttayPullLeverStatusRuntime("error: " .. tostring(pulled))
+		end
+        return
+    end
+
+    local lockFragment = tonumber(tostring(GetLockConfigValue("LockFragment") or "0")) or 0
+    if lockFragment > 0 and CuttayCurrentFragments() < lockFragment then
+        CuttaySetStatus("FARM_FRAGMENT", string.format("Farm locked fragments: %s/%s", CuttayCurrentFragments(), lockFragment))
+        RequestFragmentFarm(lockFragment)
+        return
+    end
+
+    CuttaySetV4ProgressStatus()
+end
+
+getgenv().CuttayV4Allows = function(action)
+    if getgenv().Mode ~= "CuttayV4" then return true end
+    if action == "v4" then return getgenv().CuttayV4Phase == "V4" end
+    return not getgenv().CuttayResourceFarmActive and not getgenv().TyrantFragmentFarmActive
+end
+
+if getgenv().Mode == "CuttayV4" then
+    task.spawn(function()
+        while task.wait(0.5) do
+            local ok, err = pcall(CuttayRunStep)
+            if not ok then
+                CuttaySetStatus("ERROR", "CuttayV4 recovered: " .. tostring(err))
+                task.wait(1)
+            end
+        end
+    end)
+end
+end)()
+
+-- Auto Click is handled by the single 3tn Stepped connection above.
+-- Farm wrappers still call the same engine and share its existing cooldown.
 
 -- Worker: Auto Turn On Buso (same condition and timing as bnn.lua)
 task.spawn(function()
@@ -5816,7 +8347,8 @@ end)
 task.spawn(function()
     local lastError
     while task.wait(0.1) do
-        if Settings["Auto Upgrade Race V2-V3"] then
+        if Settings["Auto Upgrade Race V2-V3"] and getgenv().Mode ~= "CuttayV4"
+            and not getgenv().TyrantFragmentFarmActive then
             local ok, err = pcall(UpgradeRaceV2AndV3)
             if not ok and tostring(err) ~= lastError then
                 lastError = tostring(err)
@@ -5832,7 +8364,8 @@ end)
 task.spawn(function()
     local lastError
     while task.wait(0.2) do
-        if Settings["Auto Get Cyborg"] or Settings["Auto Get Fully Cyborg"] then
+        if (Settings["Auto Get Cyborg"] or Settings["Auto Get Fully Cyborg"])
+            and getgenv().Mode ~= "CuttayV4" and not getgenv().TyrantFragmentFarmActive then
             local ok, err = pcall(GetCyborg)
             if not ok and tostring(err) ~= lastError then
                 lastError = tostring(err)
@@ -5847,7 +8380,8 @@ end)
 -- Worker 3: Auto Get Ghoul
 task.spawn(function()
     while task.wait(0.2) do
-        if Settings["Auto Get Ghoul"] then
+        if Settings["Auto Get Ghoul"] and getgenv().Mode ~= "CuttayV4"
+            and not getgenv().TyrantFragmentFarmActive then
             pcall(GetRaceGhoul)
         end
     end
@@ -5856,7 +8390,8 @@ end)
 -- Worker 4: Teleport Ancient Clock
 task.spawn(function()
     while task.wait(0.2) do
-        if Settings["Teleport Acient Clock"] then
+        if Settings["Teleport Acient Clock"] and getgenv().Mode ~= "CuttayV4"
+            and not getgenv().TyrantFragmentFarmActive then
             pcall(function()
                 local state = TeleportTempleOfTime()
                 if state == "locked" then
@@ -5881,7 +8416,8 @@ end)
 -- Worker 5: Auto Pull Lever
 task.spawn(function()
     while task.wait(0.1) do
-        if Settings["Auto Pull Lever"] or Settings["Auto Pull Lever V4"] then
+        if (Settings["Auto Pull Lever"] or Settings["Auto Pull Lever V4"])
+            and getgenv().Mode ~= "CuttayV4" and not getgenv().TyrantFragmentFarmActive then
             pcall(PullLeverV4)
         end
     end
@@ -5890,7 +8426,8 @@ end)
 -- Worker 6: Auto Buy Gear
 task.spawn(function()
     while task.wait(0.2) do
-        if Settings["Auto Buy Gear"] then
+        if Settings["Auto Buy Gear"] and not getgenv().TyrantFragmentFarmActive
+            and (getgenv().Mode ~= "CuttayV4" or getgenv().CuttayV4Phase == "V4") then
             pcall(BuyGearV4)
         end
     end
@@ -5899,7 +8436,8 @@ end)
 -- Worker 7: Auto Choose Gears
 task.spawn(function()
     while task.wait(0.3) do
-        if Settings["Auto Choose Gears"] then
+        if Settings["Auto Choose Gears"] and not getgenv().TyrantFragmentFarmActive
+            and (getgenv().Mode ~= "CuttayV4" or getgenv().CuttayV4Phase == "V4") then
             pcall(ChooseGearV4)
         end
     end
@@ -6047,9 +8585,8 @@ local function runRaceTrainingWorkLegacy()
                 local mobHrp = mob.PrimaryPart or mob:FindFirstChild("HumanoidRootPart")
                 if not mobHrp or not char:FindFirstChild("HumanoidRootPart") then break end
 
-                local targetPos = mobHrp.Position + Vector3.new(0, 25, 7)
                 local dist = (char.HumanoidRootPart.Position - mobHrp.Position).Magnitude
-                ToTarget(CFrame.new(targetPos))
+                TweenManager.FollowMob(mob, CFrame.new(0, 25, 7), true)
 
                 if dist <= 50 then
                     BringMob(mob)
@@ -6129,9 +8666,9 @@ local function runRaceTrainingWork()
             local root = mob:FindFirstChild("HumanoidRootPart")
             if root then
                 if Settings["Select Weapon"] == "Blox Fruit" then
-                    ToTarget(root.CFrame * CFrame.new(-7, 20, 0))
+                    TweenManager.FollowMob(mob, CFrame.new(-7, 20, 0))
                 else
-                    ToTarget(root.CFrame * CFrame.new(7, 20, 0))
+                    TweenManager.FollowMob(mob, CFrame.new(7, 20, 0))
                 end
             end
             currentTrainingStatus = "Haunted Castle: farming " .. tostring(mob.Name)
@@ -6166,7 +8703,9 @@ end
 -- Worker 8: Auto Finish Train Quest
 task.spawn(function()
     while task.wait() do
-        if Settings["Auto Finish Train Quest"] then
+        if Settings["Auto Finish Train Quest"] and not getgenv().TyrantFragmentFarmActive
+            and (getgenv().Mode ~= "CuttayV4" or (getgenv().CuttayV4Phase == "V4"
+				and not getgenv().CuttayV4RaceComplete)) then
             pcall(function()
                 if Settings["Stack Train With Trial Race"] and not CheckGoTrain() then
                     isCurrentlyTraining = false
@@ -6195,7 +8734,8 @@ local pos_plr_trial = {
 task.spawn(function()
 	while task.wait(0.1) do
 		pcall(function()
-			if Settings["Kill players When complete Trial"] then
+			if Settings["Kill players When complete Trial"] and not getgenv().TyrantFragmentFarmActive
+				and (getgenv().Mode ~= "CuttayV4" or getgenv().CuttayV4Phase == "V4") then
 				local temple = GetTempleOfTime()
 				if temple and temple:FindFirstChild("FFABorder") and temple.FFABorder:FindFirstChild("Forcefield") and temple.FFABorder.Forcefield.Transparency ~= 1 then
 					if game:GetService("Players").LocalPlayer.PlayerGui.Main.TopHUDList.RaidTimer.Visible then
@@ -6278,6 +8818,8 @@ task.spawn(function()
 	local cachedIsHelper = isAlly
 	local lastRoleRefresh = 0
 	while task.wait(0.1) do
+		if getgenv().TyrantFragmentFarmActive then continue end
+		if getgenv().Mode == "CuttayV4" and getgenv().CuttayV4Phase ~= "V4" then continue end
 		-- Refresh role cache mỗi 2 giây
 		if tick() - lastRoleRefresh > 2 then
 			refreshTurnV3Roles()
@@ -6439,7 +8981,14 @@ local function Upd()
         T("Phase:",kc),T(tostring(ps).." ("..tostring(pv or "N/A")..")",pc2)
     )
 end
-RS.Heartbeat:Connect(function()
+if getgenv().SkiderMoonUpdateConnection then
+    getgenv().SkiderMoonUpdateConnection:Disconnect()
+end
+local moonUpdateElapsed = 0
+getgenv().SkiderMoonUpdateConnection = RS.Heartbeat:Connect(function(dt)
+    moonUpdateElapsed += dt
+    if moonUpdateElapsed < 0.25 then return end
+    moonUpdateElapsed = 0
     pcall(Upd)
 end)
 end)
@@ -6455,16 +9004,21 @@ end)
         warn("[JoinV4] JoinV4Config is missing; runtime was not started")
         return
     end
+    getgenv().JoinV4RuntimeGeneration = (tonumber(getgenv().JoinV4RuntimeGeneration) or 0) + 1
+    local JOINV4_RUNTIME_GENERATION = getgenv().JoinV4RuntimeGeneration
+    local function joinV4RuntimeAlive()
+        return getgenv().JoinV4RuntimeGeneration == JOINV4_RUNTIME_GENERATION
+    end
     getgenv().JoinV4Active = true
     getgenv().JoinV4RuntimeStatus = "Starting"
 
     -- API / TIMING CONSTANTS
-    local FM_API_URL      = "http://163.61.183.126:3000/fullmoon"
+    local FM_API_URL      = "http://mbasic6.pikamc.vn:25153/fullmoon"
     local NEAR_MOON_API_URL = "http://162.4.177.49:8080/jobid/nearmoon/gay"
     local NEAR_MOON_ENABLED = CFG["Hop Near Moon"] == true
     local NEAR_MOON_MAX_TTN = 300   -- neu timetonight > 300s thi hop di (fake moon)
     local API_BASE        = "http://mbasic7.pikamc.vn:25082"
-    local FM_API_INTERVAL  = 3      -- giây giữa các lần poll FM API
+    local FM_API_INTERVAL  = 3      -- đúng nhịp bản JoinV4 gốc
     local SYNC_INTERVAL    = 1.5   -- giây giữa các lần sync trạng thái lên API
     local HOP_STARTUP_DELAY = 3    -- giây trước khi bắt đầu hop
 
@@ -6527,6 +9081,11 @@ end)
     local isHelper = AllHelperSet[USERNAME] == true
     local isHopFM  = AllHopFMSet[USERNAME]  ~= nil   -- là slot[1] của group nào đó
     local isMain   = not isHelper
+	if getgenv().Mode == "CuttayV4" then
+		getgenv().CuttayV4Role = isMain and "Main"
+			or (isHopFM and "Helper FM" or ("Helper " .. tostring(table.find(MY_GROUP_HELPERS, USERNAME) or "?")))
+		if isHelper then getgenv().CuttayV4Group = MY_GROUP_NOTE or "?" end
+	end
 
     -- GROUP_ID
     local GROUP_ID = isHelper and (MY_GROUP_NOTE or trim(noteList[1] or "joinv4")) or ""
@@ -6556,6 +9115,9 @@ end)
     local fmHopPending    = false
     local fmPendingCheckAt = 0
     local _failedHopJobId = ""
+    if type(getgenv().JoinV4RejectedHopJobs) ~= "table" then
+        getgenv().JoinV4RejectedHopJobs = {}
+    end
 
     -- HTTP
     local function httpReq()
@@ -6638,9 +9200,13 @@ end)
         return ok and result == true
     end
 
-    -- FIND FM SERVER (Multi-fallback HTTP)
+    -- FIND FM SERVER: 2-8 players, prefer age <5m; otherwise player-only fallback.
     local function findFMServer()
-        if not FM_API_URL or FM_API_URL == "" then return nil end
+        getgenv().JoinV4FMFilterStatus = "requesting aggregate Full Moon API"
+        if not FM_API_URL or FM_API_URL == "" then
+            getgenv().JoinV4FMFilterStatus = "FM API URL missing"
+            return nil
+        end
 
         local function getField(tbl, ...)
             if type(tbl) ~= "table" then return nil end
@@ -6664,11 +9230,17 @@ end)
             return nil
         end
 
-        local function parseTimeToNight(entry)
-            for _, n in ipairs({"timetonight","timeToNight","time_to_night","timeToNightSeconds","time"}) do
-                local v = getField(entry, n); if v ~= nil then return tonumber(v) end
+        local function parseClock(value)
+            if type(value) == "number" then return value >= 0 and value or nil end
+            if type(value) ~= "string" then return nil end
+            local hours, minutes, seconds = value:match("^%s*(%d+):(%d+):(%d+)%s*$")
+            if hours then
+                if tonumber(minutes) >= 60 or tonumber(seconds) >= 60 then return nil end
+                return tonumber(hours) * 3600 + tonumber(minutes) * 60 + tonumber(seconds)
             end
-            return nil
+            local minutes, seconds = value:match("^%s*(%d+):(%d+)%s*$")
+            if not minutes or tonumber(seconds) >= 60 then return nil end
+            return tonumber(minutes) * 60 + tonumber(seconds)
         end
 
         local resp = nil
@@ -6687,37 +9259,71 @@ end)
                 break
             end
         end
-        if not resp or resp.StatusCode ~= 200 then return nil end
+        if not resp or resp.StatusCode ~= 200 then
+            getgenv().JoinV4FMFilterStatus = "FM API HTTP failed"
+            return nil
+        end
 
         local ok2, parsed = pcall(function() return HttpService:JSONDecode(resp.Body) end)
-        if not ok2 or type(parsed) ~= "table" then return nil end
+        if not ok2 or type(parsed) ~= "table" then
+            getgenv().JoinV4FMFilterStatus = "FM API JSON decode failed"
+            return nil
+        end
+        local sourceType = tostring(parsed.type or ""):lower()
+        if parsed.success ~= true or (sourceType ~= "fullmoon" and sourceType ~= "main" and sourceType ~= "duphong") then
+            getgenv().JoinV4FMFilterStatus = "FM API failed or unsupported type: " .. sourceType
+            return nil
+        end
 
         local entries
         if type(parsed.data) == "table" and #parsed.data > 0 then
             entries = parsed.data
+        elseif type(parsed.servers) == "table" and #parsed.servers > 0 then
+            entries = parsed.servers
         elseif type(parsed) == "table" and #parsed > 0 then
             entries = parsed
-        else return nil end
+        else
+            getgenv().JoinV4FMFilterStatus = "FM API has no data[]/servers[]"
+            return nil
+        end
 
-        local candidates = {}
+        local youngCandidates, playerCandidates = {}, {}
+        local currentPlaceRows = 0
         for _, v in ipairs(entries) do
             if type(v) ~= "table" then continue end
-            local jobId   = getField(v, "jobid","JobId","JobID","jobId","job_id")
-            local placeId = getField(v, "placeid","PlaceId","placeId","place_id")
-            local players = parsePlayers(getField(v, "players","Players","playerCount","PlayerCount"))
-            if not jobId or jobId == "" then continue end
-            if tostring(jobId) == tostring(game.JobId) then continue end
-            local cached = fmJoinedCache[tostring(jobId)]
+            local jobId = getField(v, "jobid", "job_id")
+            local placeId = getField(v, "placeid", "place_id")
+            local players = parsePlayers(getField(v, "player", "players", "playerCount"))
+            local maxPlayers = parsePlayers(getField(v, "maxplayers")) or 12
+            if type(jobId) ~= "string" or jobId == "" or jobId == tostring(game.JobId) then continue end
+            local cached = fmJoinedCache[jobId]
             if cached and (os.time() - cached) < FM_CACHE_EXPIRE then continue end
-            if not placeId or tonumber(placeId) ~= tonumber(game.PlaceId) then continue end
-            if players and tonumber(players) >= 2 and tonumber(players) <= 7 then
-                table.insert(candidates, {jobId = tostring(jobId), players = tonumber(players)})
-            end
+            if tonumber(placeId) ~= tonumber(game.PlaceId) then continue end
+            currentPlaceRows = currentPlaceRows + 1
+            if not players or players < 2 or players > 8 or players >= maxPlayers then continue end
+
+            local age = parseClock(getField(v, "age"))
+            local candidate = { jobId = jobId, players = players, age = age }
+            table.insert(playerCandidates, candidate)
+            if age and age >= 0 and age < 5 * 60 then table.insert(youngCandidates, candidate) end
         end
-        if #candidates == 0 then return nil end
-        -- Chon server it player nhat de tranh race condition
-        table.sort(candidates, function(a, b) return a.players < b.players end)
-        return candidates[1].jobId
+
+        -- Use player-only fallback only when no eligible row has age below five minutes.
+        local candidates = #youngCandidates > 0 and youngCandidates or playerCandidates
+        table.sort(candidates, function(a, b)
+            if #youngCandidates > 0 and a.age ~= b.age then return a.age < b.age end
+            if a.players ~= b.players then return a.players < b.players end
+            return a.jobId < b.jobId
+        end)
+        if #candidates > 0 then
+            getgenv().JoinV4FMFilterStatus = #youngCandidates > 0 and "2-8 players | age <5m" or "2-8 players | age fallback"
+            return candidates[1].jobId
+        end
+        getgenv().JoinV4FMFilterStatus = string.format(
+            "no match P%s rows %d/%d",
+            tostring(game.PlaceId), currentPlaceRows, #entries
+        )
+        return nil
     end
 
     -- FIND NEAR MOON SERVER (API khong co timetonight, chi loc player + placeId)
@@ -6786,7 +9392,7 @@ end)
             if cached and (os.time() - cached) < FM_CACHE_EXPIRE then continue end
             if not placeId or tonumber(placeId) ~= tonumber(game.PlaceId) then continue end
             -- Loc: players 2..6
-            if players and tonumber(players) >= 2 and tonumber(players) <= 7 then
+            if players and tonumber(players) >= 2 and tonumber(players) <= 6 then
                 table.insert(candidates, {jobId = tostring(jobId), players = tonumber(players)})
             end
         end
@@ -6811,25 +9417,77 @@ end)
     -- TELEPORT
     local TeleportService = game:GetService("TeleportService")
     TeleportService.TeleportInitFailed:Connect(function(_player, result, _msg)
-        local dead = result == Enum.TeleportResult.Failure
-            or result == Enum.TeleportResult.GameEnded
-            or result == Enum.TeleportResult.Unauthorized
-        if dead and lastFmApiResult and lastFmApiResult ~= "" then
-            warn("[JoinV4] TeleportInitFailed (" .. tostring(result) .. ") -> blacklist " .. lastFmApiResult:sub(1,8))
-            _failedHopJobId = lastFmApiResult
-            fmJoinedCache[lastFmApiResult] = os.time()
-            lastFmApiResult = nil
-            lastFmApiAt     = 0
+        local lastAttempt = getgenv().JoinV4LastHopAttempt
+        local failedJobId = nil
+        if type(lastAttempt) == "table"
+            and tostring(lastAttempt.SourceJobId or "") == tostring(game.JobId)
+            and tick() - (tonumber(lastAttempt.At) or 0) <= 30
+        then
+            failedJobId = tostring(lastAttempt.JobId or "")
+        end
+        if not failedJobId or failedJobId == "" then
+            failedJobId = lastFmApiResult
+        end
+        -- This event only fires for a failed teleport. Handle every result,
+        -- including GameNotFound/GameFull/Flooded (771 was previously missed).
+        if failedJobId and failedJobId ~= "" then
+            warn("[JoinV4] TeleportInitFailed (" .. tostring(result) .. ") -> blacklist " .. failedJobId:sub(1,8))
+            _failedHopJobId = failedJobId
+            fmJoinedCache[failedJobId] = os.time()
+            getgenv().JoinV4RejectedHopJobs[failedJobId] = os.time()
+            if lastFmApiResult == failedJobId then
+                lastFmApiResult = nil
+            end
+            lastFmApiAt = 0
+            getgenv().JoinV4LastHopAttempt = nil
         end
     end)
 
-    local function hopTo(jobId)
-        pcall(function()
-            local sb = ReplicatedStorage:WaitForChild("__ServerBrowser", 5)
-            if sb then
-                sb:InvokeServer("teleport", jobId)
-            end
+    local function hopTo(jobId, targetPlaceId, allowWindowRetry)
+        jobId = tostring(jobId or "")
+        if jobId == "" or jobId == tostring(game.JobId) then return false end
+        local failedAt = fmJoinedCache[jobId]
+        if not allowWindowRetry and failedAt and os.time() - failedAt < FM_CACHE_EXPIRE then
+            return false, "cached"
+        end
+        local rejectedAt = getgenv().JoinV4RejectedHopJobs[jobId]
+        if not allowWindowRetry and rejectedAt and os.time() - rejectedAt < 1800 then
+            return false, "rejected"
+        end
+
+        -- Never send an unverified or cross-place JobId to __ServerBrowser.
+        -- Account sync and the Full Moon endpoint must both prove that the
+        -- JobId belongs to the exact sub-place the player is currently in.
+        local verifiedPlaceId = tonumber(targetPlaceId)
+        local currentPlaceId = tonumber(game.PlaceId)
+        if not verifiedPlaceId or verifiedPlaceId ~= currentPlaceId then
+            warn(string.format(
+                "[JoinV4] Blocked JobId %s: target PlaceId=%s, current PlaceId=%s",
+                jobId:sub(1, 8), tostring(targetPlaceId), tostring(game.PlaceId)
+            ))
+            fmJoinedCache[jobId] = os.time()
+            getgenv().JoinV4RejectedHopJobs[jobId] = os.time()
+            return false, "wrong_place"
+        end
+
+        local sb = ReplicatedStorage:FindFirstChild("__ServerBrowser")
+            or ReplicatedStorage:WaitForChild("__ServerBrowser", 5)
+        if not sb then return false, "no_server_browser" end
+
+        -- Exact mechanism from the stable reference: callers control the retry
+        -- window; every call sends one __ServerBrowser teleport request.
+        local now = tick()
+        getgenv().JoinV4LastHopAttempt = {
+            JobId = jobId,
+            PlaceId = verifiedPlaceId,
+            SourceJobId = tostring(game.JobId),
+            At = now,
+        }
+
+        local ok = pcall(function()
+            sb:InvokeServer("teleport", jobId)
         end)
+        return ok, ok and "sent" or "invoke_failed"
     end
 
     -- NATIVE V4 STATUS CHECK
@@ -6950,6 +9608,10 @@ end)
 
         local limitMain = math.max(1, math.min(50, tonumber(CFG["LimitMainPerGroup"]) or 10))
         local numGroups = #helperGroups
+		local payloadRace = "Unknown"
+		pcall(function()
+			payloadRace = CuttayDisplayRace(Player.Data.Race.Value)
+		end)
 
         return {
             username      = USERNAME,
@@ -6969,6 +9631,9 @@ end)
             needsPurchase = isBuy,
             canTrial      = isTrial,
             complete      = isDone,
+			cuttayMode    = getgenv().Mode == "CuttayV4",
+			race           = payloadRace,
+			targetRace     = getgenv().CuttayV4TargetRace,
             groups        = groupsArr,
             limitMainUp   = limitMain,
             soluonggroup  = numGroups,
@@ -6980,10 +9645,23 @@ end)
         return httpPost(API_BASE .. "/data", buildPayload(hasFM))
     end
 
-    -- STATUS TEXT
-    local function setStatus(txt)
-        currentStatus = tostring(txt or "")
-    end
+	local function updateCuttayGroupState(resp)
+		if getgenv().Mode ~= "CuttayV4" or type(resp) ~= "table" then return end
+		if isMain and resp.group and type(resp.group.id) == "string" and resp.group.id ~= "" then
+			getgenv().CuttayV4Group = trim(resp.group.id)
+		end
+		if not isHelper or type(resp.accounts) ~= "table" then return end
+		for _, data in pairs(resp.accounts) do
+			if type(data) == "table" and tostring(data.role or ""):lower() == "main"
+				and trim(data.groupId or data.groupid or "") == trim(GROUP_ID) then
+				local mainRace = data.targetRace or data.targetrace or data.race
+				if mainRace and tostring(mainRace) ~= "" then
+					getgenv().CuttayV4MainRace = CuttayNormalizeRace(mainRace)
+					return
+				end
+			end
+		end
+	end
 
     -- ══════════════════════════════════════════════════════════════════
     -- JOINV4 DYNAMIC ISLAND UI (adapted from dynamic.lua)
@@ -6992,6 +9670,10 @@ end)
     local UserInputService = game:GetService("UserInputService")
     local RunService = game:GetService("RunService")
     local function makeSFFont(weight)
+		if _CUTTAY_MODE then
+			local fredokaOk, fredoka = pcall(function() return Font.fromEnum(Enum.Font.FredokaOne) end)
+			if fredokaOk and fredoka then return fredoka end
+		end
         local ok, face = pcall(function()
             return Font.new("rbxasset://fonts/families/Inter.json", weight)
         end)
@@ -7019,7 +9701,7 @@ end)
     local COMPACT_SIZE  = UDim2.new(0, 286, 0, 40)
     local EXPANDED_SIZE = UDim2.new(0, 390, 0, 210)
 
-    local ScreenGui, MainCard, RolePill, GroupPill, MoonLabel, StatusLabel
+    local ScreenGui, MainCard, RolePill, GroupPill, MoonLabel, StatusLabel, TitleLabel, MoonCaption
     local CompactRole, CompactStatus, StatusDot, IslandStroke, IslandCorner
     local CompactContent, ExpandedContent
     local isExpanded, isAnimating = false, false
@@ -7059,11 +9741,13 @@ end)
         local s = tostring(value or ""):lower()
         if s:find("timeout") or s:find("fail") or s:find("error") or s:find("conflict") then
             return C_RED
-        elseif s:find("trial") or s:find("done") or s:find("complete") or s:find("full moon") or s:find("fm active") then
+        elseif s:find("ready") or s:find("trial") or s:find("done") or s:find("complete") or s:find("full moon") or s:find("fm active") then
             return C_GREEN
-        elseif s:find("hop") or s:find("teleport") or s:find("join") then
+        elseif s:find("get_v3") or s:find("pull_lever") or s:find("farm_fragment")
+			or s:find("upgrade") or s:find("tyrant") or s:find("prepare")
+			or s:find("hop") or s:find("teleport") or s:find("join") then
             return C_BLUE
-        elseif s:find("train") or s:find("buy") then
+        elseif s:find("farm") or s:find("train") or s:find("buy") then
             return C_ORANGE
         elseif s:find("wait") or s:find("sett") or s:find("connect") or s:find("check") then
             return Color3.fromRGB(100, 210, 255)
@@ -7074,24 +9758,34 @@ end)
     local function paintStatus(value)
         statusColor = colorForStatus(value)
         if StatusDot then StatusDot.BackgroundColor3 = statusColor end
-        if IslandStroke then
-            TweenService:Create(IslandStroke, TweenInfo.new(0.25), {
-                Color = statusColor,
-                Transparency = 0.18,
-            }):Play()
-        end
         if CompactStatus then
             CompactStatus.Text = tostring(value or "")
             CompactStatus.TextColor3 = statusColor
         end
         if StatusLabel then
-            StatusLabel.Text = tostring(value or "")
+            StatusLabel.Text = (_CUTTAY_MODE and "Status Farming : " or "") .. tostring(value or "")
             StatusLabel.TextColor3 = statusColor
+        end
+        if IslandStroke then
+            pcall(function()
+                TweenService:Create(IslandStroke, TweenInfo.new(0.25), {
+                    Color = statusColor,
+                    Transparency = 0.18,
+                }):Play()
+            end)
         end
     end
 
     local function setStatus(txt)
-        currentStatus = tostring(txt or "")
+		-- Helper slot 1 keeps the original JoinV4 HopFM status instead of
+		-- having it hidden by the Cuttay farming status.
+        if _CUTTAY_MODE and not isHopFM then
+            currentStatus = tostring(getgenv().CuttayV4Status or txt or "")
+        elseif not isHopFM and Settings["Auto Upgrade Race V2-V3"] and getgenv().RaceUpgradeStatus then
+            currentStatus = tostring(getgenv().RaceUpgradeStatus)
+        else
+            currentStatus = tostring(txt or "")
+        end
         getgenv().JoinV4RuntimeStatus = currentStatus
         paintStatus(currentStatus)
     end
@@ -7137,19 +9831,34 @@ end)
 
     local function createUI()
         local function resolveGuiParent()
-            if gethui then
-                local ok, result = pcall(gethui)
-                if ok and result then return result end
-            end
-            local playerGui = Player:FindFirstChildOfClass("PlayerGui") or Player:FindFirstChild("PlayerGui")
-            return playerGui or CoreGui
+            -- Keep the status UI accessible to ordinary worker threads.
+            -- gethui/CoreGui descendants can require Plugin capability here.
+            local playerGui = Player:FindFirstChildOfClass("PlayerGui") or Player:WaitForChild("PlayerGui", 5)
+            assert(playerGui, "PlayerGui is not ready for Dynamic Island")
+            return playerGui
+        end
+
+        -- A re-execute can change the preferred GUI parent (gethui, PlayerGui,
+        -- or CoreGui). Remove every stale JoinV4UI first; otherwise the old
+        -- expanded card remains visible on top of the new compact UI.
+        isExpanded = false
+        isAnimating = false
+        local guiRoots = { CoreGui }
+        local playerGui = Player:FindFirstChildOfClass("PlayerGui") or Player:FindFirstChild("PlayerGui")
+        if playerGui then table.insert(guiRoots, playerGui) end
+        if gethui then
+            local huiOk, hui = pcall(gethui)
+            if huiOk and hui then table.insert(guiRoots, hui) end
+        end
+        for _, root in ipairs(guiRoots) do
+            pcall(function()
+                for _, child in ipairs(root:GetDescendants()) do
+                    if child.Name == "JoinV4UI" then child:Destroy() end
+                end
+            end)
         end
 
         local guiParent = resolveGuiParent()
-        pcall(function()
-            local old = guiParent:FindFirstChild("JoinV4UI")
-            if old then old:Destroy() end
-        end)
 
         local sg = Instance.new("ScreenGui")
         sg.Name = "JoinV4UI"
@@ -7209,12 +9918,12 @@ end)
         round(dot)
         StatusDot = dot
 
-        CompactRole = newLabel(compact, "Role", "JOIN V4", FONT_SF_BOLD, 12)
+        CompactRole = newLabel(compact, "Role", isMain and "MAIN" or "HELPER", FONT_SF_BOLD, 12)
         CompactRole.Size = UDim2.new(0, 105, 1, 0)
         CompactRole.Position = UDim2.new(0, 34, 0, 0)
         CompactRole.ZIndex = 52
 
-        CompactStatus = newLabel(compact, "Status", "Starting...", FONT_SF_SEMI, 12)
+        CompactStatus = newLabel(compact, "Status", currentStatus, FONT_SF_SEMI, 12)
         CompactStatus.Size = UDim2.new(1, -142, 1, 0)
         CompactStatus.Position = UDim2.new(0, 132, 0, 0)
         CompactStatus.TextXAlignment = Enum.TextXAlignment.Right
@@ -7230,7 +9939,8 @@ end)
         expanded.Parent = island
         ExpandedContent = expanded
 
-        local title = newLabel(expanded, "Title", "JOIN V4", FONT_SF_BOLD, 18)
+        local title = newLabel(expanded, "Title", _CUTTAY_MODE and "CUTTAY V4" or "JOIN V4", FONT_SF_BOLD, 18)
+        TitleLabel = title
         title.Size = UDim2.new(0, 130, 0, 26)
         title.Position = UDim2.new(0, 22, 0, 15)
         title.ZIndex = 52
@@ -7261,12 +9971,12 @@ end)
             val.Position = UDim2.new(0, 96, 0, y)
             val.TextXAlignment = Enum.TextXAlignment.Right
             val.ZIndex = 52
-            return val
+            return val, cap
         end
 
         RolePill = makeInfoRow(55, "Role")
         GroupPill = makeInfoRow(84, "Group")
-        MoonLabel = makeInfoRow(113, "Moon")
+        MoonLabel, MoonCaption = makeInfoRow(113, _CUTTAY_MODE and "Race" or "Moon")
 
         local statusBox = Instance.new("Frame")
         statusBox.Name = "JoinStatus"
@@ -7344,8 +10054,14 @@ end)
         end)
 
         local phase = 0
-        RunService.Heartbeat:Connect(function(dt)
-            if not island.Parent then return end
+        if getgenv().SkiderIslandPulseConnection then
+            getgenv().SkiderIslandPulseConnection:Disconnect()
+        end
+        getgenv().SkiderIslandPulseConnection = RunService.Heartbeat:Connect(function(dt)
+            if not island.Parent then
+                getgenv().SkiderIslandPulseConnection:Disconnect()
+                return
+            end
             phase = (phase + dt * 3.2) % (math.pi * 2)
             local pulse = (math.sin(phase) + 1) * 0.5
             dot.Size = UDim2.fromOffset(9 + pulse * 3, 9 + pulse * 3)
@@ -7364,8 +10080,17 @@ end)
             return
         end
 
+        setStatus(currentStatus)
+        if TitleLabel then
+            TitleLabel.Text = _CUTTAY_MODE and "CUTTAY V4"
+                or (not isHopFM and Settings["Auto Upgrade Race V2-V3"] and "RACE V2-V3" or "JOIN V4")
+        end
+
         local roleText, roleColor
-        if isMain then
+        if _CUTTAY_MODE then
+			roleText = tostring(getgenv().CuttayV4Role or (isMain and "Main" or "Helper")):upper()
+			roleColor = isMain and C_PURPLE or C_BLUE
+		elseif isMain then
             roleText, roleColor = "MAIN", C_PURPLE
         elseif isHopFM then
             roleText, roleColor = "HELPER (FM)", C_BLUE
@@ -7378,7 +10103,10 @@ end)
         CompactRole.Text = roleText
         CompactRole.TextColor3 = roleColor
 
-        if isHelper then
+        if _CUTTAY_MODE then
+			GroupPill.Text = tostring(getgenv().CuttayV4Group or "Assigning...")
+			GroupPill.TextColor3 = C_ORANGE
+		elseif isHelper then
             GroupPill.Text = tostring(MY_GROUP_NOTE or "?")
             GroupPill.TextColor3 = C_ORANGE
         elseif myAssignedGroupId and myAssignedGroupId ~= "" then
@@ -7390,10 +10118,18 @@ end)
         end
 
         local hasFM = isNight() and isFullMoon()
-        if hasFM then
+		if not isHopFM and (_CUTTAY_MODE or Settings["Auto Upgrade Race V2-V3"]) then
+			local currentRace = CuttayDisplayRace(Player.Data.Race.Value)
+			local targetRace = tostring((_CUTTAY_MODE and getgenv().CuttayV4TargetRace) or currentRace)
+			MoonCaption.Text = "Race"
+			MoonLabel.Text = currentRace == targetRace and currentRace or (currentRace .. " → " .. targetRace)
+			MoonLabel.TextColor3 = C_BLUE
+        elseif hasFM then
+            MoonCaption.Text = "Moon"
             MoonLabel.Text = "FULL MOON · ACTIVE"
             MoonLabel.TextColor3 = C_GREEN
         else
+            MoonCaption.Text = "Moon"
             local moonText = ""
             pcall(function()
                 if type(CheckMoon) == "function" then moonText = tostring(CheckMoon()) end
@@ -7403,7 +10139,6 @@ end)
             MoonLabel.TextColor3 = C_MUTED
         end
 
-        paintStatus(currentStatus)
     end
 
     -- BOOT
@@ -7418,12 +10153,19 @@ end)
             Player:WaitForChild("DataLoaded", 5)
         end
     end)
-    setStatus("Loaded & Running")
-    getgenv().JoinV4RuntimeStatus = "Loaded & Running"
+    local statusOk, statusErr = pcall(setStatus, "Loaded & Running")
+    if not statusOk then warn("[JoinV4] Initial status failed: " .. tostring(statusErr)) end
     task.wait(0.5)
 
     task.spawn(function()
-        while task.wait(0.4) do pcall(updateUI) end
+        while joinV4RuntimeAlive() and task.wait(0.4) do
+            if not joinV4RuntimeAlive() then break end
+            local ok, err = pcall(updateUI)
+            if not ok and tick() - (getgenv().JoinV4UIErrorAt or 0) >= 5 then
+                getgenv().JoinV4UIErrorAt = tick()
+                warn("[JoinV4] UI update failed: " .. tostring(err))
+            end
+        end
     end)
 
     if not isHelper and not isMain then
@@ -7442,7 +10184,7 @@ end)
             local isHopping  = false   -- guard: khong retry khi dang teleport
             local lastConflictCheckAt = 0
 
-            while task.wait(0.25) do
+            while joinV4RuntimeAlive() and task.wait(0.25) do
                 local nowTick = tick()
 
                 if isNight() and isFullMoon() then
@@ -7453,6 +10195,7 @@ end)
                         lastConflictCheckAt = nowTick
                         pcall(function()
                             local resp = syncToAPI()
+							updateCuttayGroupState(resp)
                             takenJobIds = {}
                             if resp and resp.accounts then
                                 for name, data in pairs(resp.accounts) do
@@ -7509,6 +10252,7 @@ end)
                     lastConflictCheckAt = nowTick
                     pcall(function()
                         local resp = syncToAPI()
+						updateCuttayGroupState(resp)
                         takenJobIds = {}
                         if resp and resp.accounts then
                             for name, data in pairs(resp.accounts) do
@@ -7541,7 +10285,9 @@ end)
                             lastFmApiResult = nil
                         else
                             lastFmApiResult = (found and found ~= game.JobId) and found or nil
-                            if not lastFmApiResult then setStatus("No FM server, retrying...") end
+                            if not lastFmApiResult then
+                                setStatus("No FM: " .. tostring(getgenv().JoinV4FMFilterStatus or "retrying"))
+                            end
                         end
                         isFetching = false
                     end)
@@ -7559,8 +10305,8 @@ end)
                         setStatus("Hop FM: " .. hopT:sub(1,8) .. "...")
                         pcall(function() writefile("jv4_fmhop_pending.txt", "true") end)
                         task.spawn(function()
-                            hopTo(hopT)
-                            task.wait(12)   -- cho teleport hoan tat (toi da 12s)
+                            hopTo(hopT, game.PlaceId)
+                            task.wait(12)   -- đúng cửa sổ chờ của bản gốc
                             isHopping = false
                         end)
                     else
@@ -7574,7 +10320,8 @@ end)
                             local el = nowTick - lastHopAt_
                             if el >= 10 then
                                 setStatus("Hop timeout - try next server")
-                                fmJoinedCache[hopT] = os.time() - (FM_CACHE_EXPIRE - 60)
+                                fmJoinedCache[hopT] = os.time()
+                                getgenv().JoinV4RejectedHopJobs[hopT] = os.time()
                                 lastFmApiResult = nil; lastFmApiAt = 0; lastHopT = ""
                             else
                                 setStatus("Waiting teleport " .. hopT:sub(1,8) .. " (" .. math.floor(el) .. "s)...")
@@ -7602,7 +10349,7 @@ end)
             local lastHopTHelper  = ""
             local lastHopAtHelper = 0
 
-            while task.wait(SYNC_INTERVAL) do
+            while joinV4RuntimeAlive() and task.wait(SYNC_INTERVAL) do
                 pcall(function()
                     if fmHopPending and tick() < fmPendingCheckAt then
                         setStatus(string.format("Settling... %ds", math.ceil(fmPendingCheckAt - tick())))
@@ -7612,6 +10359,7 @@ end)
                     local hasFM = isNight() and isFullMoon()
 
                     local resp = syncToAPI()
+					updateCuttayGroupState(resp)
 
                     if isHopFM then
                         setStatus(hasFM and "FM active - broadcast jobId" or "Waiting Full Moon...")
@@ -7624,9 +10372,11 @@ end)
                     end
 
                     local fmJobId = nil
+                    local fmPlaceId = nil
                     local fmWho   = nil
                     local hopFMFound = false   -- debug: co tim thay HopFM trong accounts khong
                     local hopFMFMState = "?"  -- debug: fullMoon cua HopFM la gi
+                    local rejectedPlaceId = nil
                     local accCount = 0
 
                     for name, data in pairs(resp.accounts) do
@@ -7635,24 +10385,33 @@ end)
                             hopFMFound = true
                             local helperHasFM  = (data.fullMoon  == true) or (data.fullmoon  == true)
                             local helperNearFM = (data.nearFM    == true) or (data.nearfm    == true)
+                            local accountPlaceId = tonumber(data.placeid or data.placeId or data.PlaceId)
                             hopFMFMState = tostring(data.fullMoon or data.fullmoon or "nil")
                             if helperHasFM then
                                 local jid = tostring(data.jobid or data.jobId or "")
-                                if jid ~= "" then
-                                    fmJobId = jid; fmWho = name; break
+                                if jid ~= "" and accountPlaceId == tonumber(game.PlaceId) then
+                                    fmJobId = jid; fmPlaceId = accountPlaceId; fmWho = name; break
+                                elseif jid ~= "" then
+                                    rejectedPlaceId = accountPlaceId or "missing"
                                 end
                             elseif helperNearFM then
                                 -- HopFM dang o near-moon server, follow vao de chuan bi
                                 local jid = tostring(data.jobid or data.jobId or "")
-                                if jid ~= "" and jid ~= game.JobId then
-                                    fmJobId = jid; fmWho = name .. "[NearFM]"; break
+                                if jid ~= "" and jid ~= game.JobId
+                                    and accountPlaceId == tonumber(game.PlaceId)
+                                then
+                                    fmJobId = jid; fmPlaceId = accountPlaceId; fmWho = name .. "[NearFM]"; break
+                                elseif jid ~= "" and jid ~= game.JobId then
+                                    rejectedPlaceId = accountPlaceId or "missing"
                                 end
                             end
                         end
                     end
 
                     if not fmJobId then
-                        if hopFMFound then
+                        if rejectedPlaceId ~= nil then
+                            setStatus("Skip HopFM PlaceId " .. tostring(rejectedPlaceId) .. " != " .. tostring(game.PlaceId))
+                        elseif hopFMFound then
                             setStatus("Waiting HopFM FM: " .. hopFMFMState .. " | acc=" .. accCount)
                         else
                             setStatus("HopFM not in group | acc=" .. accCount .. (hasFM and " [FM here]" or ""))
@@ -7669,7 +10428,7 @@ end)
                     if fmJobId ~= lastHopTHelper then
                         lastHopAtHelper = nowTick; lastHopTHelper = fmJobId
                         setStatus("Join " .. (fmWho or "HopFM") .. " -> " .. fmJobId:sub(1,8) .. "...")
-                        hopTo(fmJobId); task.wait(0.5)
+                        hopTo(fmJobId, fmPlaceId, true); task.wait(0.5)
                     else
                         local el = nowTick - lastHopAtHelper
                         if el >= 8 then
@@ -7678,7 +10437,7 @@ end)
                             lastHopTHelper = ""; lastHopAtHelper = 0
                         else
                             setStatus("Hopping -> " .. fmJobId:sub(1,8) .. " (" .. math.floor(el) .. "s)...")
-                            hopTo(fmJobId); task.wait(0.5)
+                            hopTo(fmJobId, fmPlaceId, true); task.wait(0.5)
                         end
                     end
                 end)
@@ -7693,9 +10452,10 @@ end)
             local lastHopTMain  = ""
             local lastHopAtMain = 0
 
-            while task.wait(1.5) do
+            while joinV4RuntimeAlive() and task.wait(1.5) do
                 pcall(function()
                     local resp = syncToAPI()
+					updateCuttayGroupState(resp)
                     if resp and resp.group and type(resp.group.id) == "string" and resp.group.id ~= "" then
                         local assignedId = trim(resp.group.id)
                         for _, note in ipairs(noteList) do
@@ -7807,6 +10567,7 @@ end)
                     end
 
                     local fmJobId    = nil
+                    local fmPlaceId  = nil
                     local notReady   = {}
                     local helperTotal = 0
 
@@ -7818,11 +10579,15 @@ end)
                         else
                             local helperHasFM = (data.fullMoon == true) or (data.fullmoon == true)
                             local jid = tostring(data.jobid or data.jobId or "")
+                            local accountPlaceId = tonumber(data.placeid or data.placeId or data.PlaceId)
                             if not helperHasFM or jid == "" then
                                 table.insert(notReady, name .. "(no FM)")
+                            elseif accountPlaceId ~= tonumber(game.PlaceId) then
+                                table.insert(notReady, name .. "(wrong place " .. tostring(accountPlaceId or "missing") .. ")")
                             elseif fmJobId == nil then
                                 fmJobId = jid
-                            elseif fmJobId ~= jid then
+                                fmPlaceId = accountPlaceId
+                            elseif fmJobId ~= jid or fmPlaceId ~= accountPlaceId then
                                 table.insert(notReady, name .. "(diff server)")
                             end
                         end
@@ -7847,7 +10612,7 @@ end)
                     if fmJobId ~= lastHopTMain then
                         lastHopAtMain = nowTick; lastHopTMain = fmJobId
                         setStatus("Join FM (all helpers ready)...")
-                        hopTo(fmJobId); task.wait(0.5)
+                        hopTo(fmJobId, fmPlaceId, true); task.wait(0.5)
                     else
                         local el = nowTick - lastHopAtMain
                         if el >= 8 then
@@ -7855,7 +10620,7 @@ end)
                             lastHopTMain = ""; lastHopAtMain = 0
                         else
                             setStatus("Retry join: " .. fmJobId:sub(1,8) .. "...")
-                            hopTo(fmJobId); task.wait(0.5)
+                            hopTo(fmJobId, fmPlaceId, true); task.wait(0.5)
                         end
                     end
 
