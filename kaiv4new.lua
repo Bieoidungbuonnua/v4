@@ -66,7 +66,6 @@ end
 do
     local P = game:GetService("Players")
     local L = P.LocalPlayer
-    local RS = game:GetService("RunService")
 
     local function CheckSea(v)
         local attr = workspace:GetAttribute("MAP")
@@ -162,24 +161,43 @@ do
         return g,l
     end
 
-    local G, Lb = CreateGUI()
+    -- Only the display worker is replaced on re-execution.
+    local generation = (tonumber(getgenv().JoinV4MoonUIGeneration) or 0) + 1
+    getgenv().JoinV4MoonUIGeneration = generation
+    local pg = L:FindFirstChildOfClass("PlayerGui")
+    local previous = pg and pg:FindFirstChild("MoonStatusGUI")
+    if previous then previous:Destroy() end
+    local G, Lb
+    local lastFields
 
     local function Upd()
-        if not G or not G.Parent or not Lb or not Lb.Parent then
-            G, Lb = CreateGUI()
-            if not G then return end
+        if getgenv().JoinV4HideMoonGUI == true then
+            if G and G.Parent then G.Enabled = false end
+            lastFields = nil
+            return
         end
         local ms = CheckMoon()
         local ps,_,pv = CheckMoonPhase()
-        local ct = game.Lighting.ClockTime
-        local ts = ToStart()
-        local te = ToEnd()
-        local tsStr, teStr = S2T(ts), S2T(te)
-        local pc = #P:GetPlayers()
         local isFull = (ms == "8/8" and ps == "Full Moon")
+        local ts, te = ToStart(), ToEnd()
         local show = isFull and (ts > 0 or te > 0)
-        if G.Enabled ~= show then G.Enabled = show end
-        if not show then return end
+        if not show then
+            if G and G.Parent and G.Enabled then G.Enabled = false end
+            lastFields = nil
+            return
+        end
+        if not G or not G.Parent or not Lb or not Lb.Parent then
+            G, Lb = CreateGUI()
+            lastFields = nil
+            if not G or not Lb then return end
+        end
+        if not G.Enabled then G.Enabled = true end
+        local ct = game.Lighting.ClockTime
+        local pc = #P:GetPlayers()
+        local clockText = HMS(ct)
+        local fields = table.concat({tostring(ts), tostring(te), tostring(pc), ms, tostring(ps), tostring(pv), clockText}, "|")
+        if lastFields == fields then return end
+        local tsStr, teStr = S2T(ts), S2T(te)
         local function T(t,r)
             return string.format('<font color="rgb(%d,%d,%d)">%s</font>',r.R*255,r.G*255,r.B*255,t)
         end
@@ -194,19 +212,19 @@ do
             T("Time To Start (Night/Full Moon):",kc),T(tsStr,vc),
             T("Players In Server:",kc),T(tostring(pc),vc),
             T("Time To End (Night/Full Moon):",kc),T(teStr,vc),
-            T("Moon Status:",kc),T(ms,sc),HMS(ct),
+            T("Moon Status:",kc),T(ms,sc),clockText,
             T("Phase:",kc),T(tostring(ps).." ("..tostring(pv or "N/A")..")",pc2)
         )
         if Lb.Text ~= newText then Lb.Text = newText end
+        lastFields = fields
     end
 
-    -- GUI only: refresh at 5 Hz, not every rendered frame.
-    local nextMoonUIAt = 0
-    RS.Heartbeat:Connect(function()
-        local now = tick()
-        if now < nextMoonUIAt then return end
-        nextMoonUIAt = now + 0.2
-        pcall(Upd)
+    -- GUI only: one non-overlapping update per second; no Heartbeat listener.
+    task.spawn(function()
+        while getgenv().JoinV4MoonUIGeneration == generation do
+            pcall(Upd)
+            task.wait(1)
+        end
     end)
 end
 
