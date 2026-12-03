@@ -178,7 +178,7 @@ do
         local pc = #P:GetPlayers()
         local isFull = (ms == "8/8" and ps == "Full Moon")
         local show = isFull and (ts > 0 or te > 0)
-        G.Enabled = show
+        if G.Enabled ~= show then G.Enabled = show end
         if not show then return end
         local function T(t,r)
             return string.format('<font color="rgb(%d,%d,%d)">%s</font>',r.R*255,r.G*255,r.B*255,t)
@@ -188,7 +188,7 @@ do
         local vc = Color3.fromRGB(255,255,255)
         local sc = Color3.fromRGB(0,255,150)
         local pc2 = ps=="Full Moon" and Color3.fromRGB(0,255,150) or Color3.fromRGB(255,100,100)
-        Lb.Text = string.format(
+        local newText = string.format(
             "%s\n%s %s\n%s %s\n%s %s\n%s %s [Time: %s]\n%s %s",
             T("Full Moon Status",tc),
             T("Time To Start (Night/Full Moon):",kc),T(tsStr,vc),
@@ -197,9 +197,15 @@ do
             T("Moon Status:",kc),T(ms,sc),HMS(ct),
             T("Phase:",kc),T(tostring(ps).." ("..tostring(pv or "N/A")..")",pc2)
         )
+        if Lb.Text ~= newText then Lb.Text = newText end
     end
 
+    -- GUI only: refresh at 5 Hz, not every rendered frame.
+    local nextMoonUIAt = 0
     RS.Heartbeat:Connect(function()
+        local now = tick()
+        if now < nextMoonUIAt then return end
+        nextMoonUIAt = now + 0.2
         pcall(Upd)
     end)
 end
@@ -370,6 +376,10 @@ do
     -- STATE
     local readySent        = false
     local lastReadyWrite   = 0
+    local lastReadyNearDoor = nil
+    local lastReadyRound = nil
+    local readyFileInitialized = false
+    local V3_READY_WRITE_INTERVAL = 0.5
     local handledRoundId   = ""
     local scheduledRoundId = ""
     local abilityCooldown  = 0
@@ -491,13 +501,9 @@ do
     -- WRITE OWN READY FILE
     local function writeOwnReadyFile(force)
         if not FILE_SYNC_AVAILABLE then return false end
-        if not force and tick() - lastReadyWrite < V3_FILE_POLL then return readySent end
-        lastReadyWrite = tick()
-
-        local path = ownReadyPath()
-        if not path then return false end
-
-        if handledRoundId == "" then
+        if not readyFileInitialized and handledRoundId == "" then
+            local path = ownReadyPath()
+            if not path then return false end
             local prev = safeReadJson(path)
             if prev and tostring(prev.fired_round or "") ~= "" then
                 handledRoundId = tostring(prev.fired_round)
@@ -510,8 +516,17 @@ do
             and st.nearDoor
             and not st.timerVisible
 
+        -- Publish state changes immediately; otherwise refresh at 2 Hz.
+        if not force and readyFileInitialized and ready == readySent
+            and st.nearDoor == lastReadyNearDoor and handledRoundId == lastReadyRound
+            and tick() - lastReadyWrite < V3_READY_WRITE_INTERVAL then
+            return readySent
+        end
+        local path = ownReadyPath()
+        if not path then return false end
+        lastReadyWrite = tick()
         readySent = ready
-        safeWriteJson(path, {
+        local wrote = safeWriteJson(path, {
             job_id      = game.JobId,
             username    = USERNAME,
             ready       = ready,
@@ -519,6 +534,13 @@ do
             updated_at  = v3ServerNow(),
             fired_round = handledRoundId,
         })
+        if wrote then
+            readyFileInitialized = true
+            lastReadyNearDoor = st.nearDoor
+            lastReadyRound = handledRoundId
+        else
+            readyFileInitialized = false
+        end
         return ready
     end
 
@@ -901,8 +923,9 @@ do
 
         task.spawn(function()
             while sg.Parent do
-                task.wait(0.05)
+                task.wait(0.2)
                 pcall(function()
+                    if StatusLabel.Text == currentStatus then return end
                     local s = currentStatus:lower()
                     local color
                     if s:find("countdown") then
@@ -1586,9 +1609,11 @@ end
     -- /v4info tra ve DAY DU account (jobid/fullmoon/placeid). /data cho helper co the thieu HopFM
     -- -> gop them /v4info de helper/main thay HopFM cung group.
     local _v4AccCache   = nil
-    local _v4AccCacheAt = 0
+    local _v4AccCacheAt = -math.huge
+    local _v4AccFetching = false
     local function fetchV4InfoAccounts()
-        if _v4AccCache and tick() - _v4AccCacheAt < SYNC_INTERVAL then return _v4AccCache end
+        if _v4AccFetching or tick() - _v4AccCacheAt < SYNC_INTERVAL then return _v4AccCache end
+        _v4AccFetching = true
         local out = nil
         pcall(function()
             local r = httpReq()
@@ -1603,9 +1628,10 @@ end
                 out = decoded.accounts
             end
         end)
+        _v4AccCacheAt = tick() -- throttle failed requests too
+        _v4AccFetching = false
         if out then
-            _v4AccCache   = out
-            _v4AccCacheAt = tick()
+            _v4AccCache = out
         end
         return _v4AccCache
     end
@@ -2197,10 +2223,14 @@ end
             local CXFILE_PFX = "jv4_hopfm_g"
 
             -- Ghi jobId cua minh (khi dang FM/pre-FM) hoac "" (khi seeking)
+            local lastWrittenHopFMJobId = nil
             local function writeHopFMJobIdFile(jobId)
-                pcall(function()
-                    writefile(CXFILE_PFX .. _myGrpIdx .. ".txt", tostring(jobId or ""))
+                local value = tostring(jobId or "")
+                if lastWrittenHopFMJobId == value then return end
+                local ok = pcall(function()
+                    writefile(CXFILE_PFX .. _myGrpIdx .. ".txt", value)
                 end)
+                if ok then lastWrittenHopFMJobId = value end
             end
 
             -- Doc jobId cua cac HopFM group KHAC tu file; tra ve {[gi] = jobId}
