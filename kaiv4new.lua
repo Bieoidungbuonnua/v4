@@ -130,100 +130,83 @@ do
         return string.format("%02d:%02d:%02d",h,m,s)
     end
 
+    -- Lightweight display only. Moon detection functions above are unchanged.
+    local env = getgenv()
+    local generation = (tonumber(env.JoinV4MoonUIGeneration) or 0) + 1
+    env.JoinV4MoonUIGeneration = generation
+    local pg = L:FindFirstChildOfClass("PlayerGui")
+    local previous = pg and pg:FindFirstChild("MoonStatusGUI")
+    if previous then previous:Destroy() end
+    local G, Lb
+    local lastText
+
     local function CreateGUI()
-        local pg = L:FindFirstChildOfClass("PlayerGui") or L:WaitForChild("PlayerGui", 10)
-        if not pg then return nil, nil end
-        local g = pg:FindFirstChild("MoonStatusGUI")
-        if g then g:Destroy() end
-        g = Instance.new("ScreenGui")
+        local parent = L:FindFirstChildOfClass("PlayerGui")
+        if not parent then return nil, nil end
+        local g = Instance.new("ScreenGui")
         g.Name = "MoonStatusGUI"
         g.ResetOnSpawn = false
         g.IgnoreGuiInset = true
         g.DisplayOrder = 999999999
         g.ZIndexBehavior = Enum.ZIndexBehavior.Global
         g.Enabled = false
-        g.Parent = pg
         local l = Instance.new("TextLabel")
         l.Name = "MainLabel"
-        l.Size = UDim2.new(0,600,0,130)
+        l.Size = UDim2.new(0,600,0,150)
         l.Position = UDim2.new(0.5,-300,0.5,-65)
         l.BackgroundTransparency = 1
-        l.Font = Enum.Font.GothamBold
-        l.TextSize = 20
+        l.Font = Enum.Font.Gotham
+        l.TextSize = 18
         l.TextColor3 = Color3.fromRGB(255,255,255)
-        l.TextWrapped = true
-        l.TextStrokeTransparency = 0.3
+        l.TextWrapped = false
+        l.TextStrokeTransparency = 1
         l.TextXAlignment = Enum.TextXAlignment.Left
         l.TextYAlignment = Enum.TextYAlignment.Top
-        l.ZIndex = 2147483647
-        l.RichText = true
+        l.RichText = false
         l.Parent = g
+        g.Parent = parent
         return g,l
     end
 
-    -- Only the display worker is replaced on re-execution.
-    local generation = (tonumber(getgenv().JoinV4MoonUIGeneration) or 0) + 1
-    getgenv().JoinV4MoonUIGeneration = generation
-    local pg = L:FindFirstChildOfClass("PlayerGui")
-    local previous = pg and pg:FindFirstChild("MoonStatusGUI")
-    if previous then previous:Destroy() end
-    local G, Lb
-    local lastFields
-
-    local function Upd()
-        if getgenv().JoinV4HideMoonGUI == true then
-            if G and G.Parent then G.Enabled = false end
-            lastFields = nil
-            return
-        end
-        local ms = CheckMoon()
-        local ps,_,pv = CheckMoonPhase()
-        local isFull = (ms == "8/8" and ps == "Full Moon")
-        local ts, te = ToStart(), ToEnd()
-        local show = isFull and (ts > 0 or te > 0)
-        if not show then
-            if G and G.Parent and G.Enabled then G.Enabled = false end
-            lastFields = nil
-            return
-        end
-        if not G or not G.Parent or not Lb or not Lb.Parent then
-            G, Lb = CreateGUI()
-            lastFields = nil
-            if not G or not Lb then return end
-        end
-        if not G.Enabled then G.Enabled = true end
-        local ct = game.Lighting.ClockTime
-        local pc = #P:GetPlayers()
-        local clockText = HMS(ct)
-        local fields = table.concat({tostring(ts), tostring(te), tostring(pc), ms, tostring(ps), tostring(pv), clockText}, "|")
-        if lastFields == fields then return end
-        local tsStr, teStr = S2T(ts), S2T(te)
-        local function T(t,r)
-            return string.format('<font color="rgb(%d,%d,%d)">%s</font>',r.R*255,r.G*255,r.B*255,t)
-        end
-        local tc = isFull and Color3.fromRGB(255,215,0) or Color3.fromRGB(255,100,100)
-        local kc = Color3.fromRGB(100,200,255)
-        local vc = Color3.fromRGB(255,255,255)
-        local sc = Color3.fromRGB(0,255,150)
-        local pc2 = ps=="Full Moon" and Color3.fromRGB(0,255,150) or Color3.fromRGB(255,100,100)
-        local newText = string.format(
-            "%s\n%s %s\n%s %s\n%s %s\n%s %s [Time: %s]\n%s %s",
-            T("Full Moon Status",tc),
-            T("Time To Start (Night/Full Moon):",kc),T(tsStr,vc),
-            T("Players In Server:",kc),T(tostring(pc),vc),
-            T("Time To End (Night/Full Moon):",kc),T(teStr,vc),
-            T("Moon Status:",kc),T(ms,sc),clockText,
-            T("Phase:",kc),T(tostring(ps).." ("..tostring(pv or "N/A")..")",pc2)
-        )
-        if Lb.Text ~= newText then Lb.Text = newText end
-        lastFields = fields
+    local function hide()
+        if G and G.Parent and G.Enabled then G.Enabled = false end
     end
 
-    -- GUI only: one non-overlapping update per second; no Heartbeat listener.
+    local function Upd()
+        if env.JoinV4HideMoonGUI == true then
+            hide()
+            return
+        end
+        -- Cheap phase check first; no texture scan or formatting outside FM.
+        local ps,_,pv = CheckMoonPhase()
+        if ps ~= "Full Moon" or CheckMoon() ~= "8/8" then
+            hide()
+            return
+        end
+        local ts, te = ToStart(), ToEnd()
+        if ts <= 0 and te <= 0 then hide(); return end
+        if not G or not G.Parent or not Lb or not Lb.Parent then
+            if G and G.Parent then G:Destroy() end
+            G, Lb = CreateGUI()
+            lastText = nil
+            if not G or not Lb then return end
+        end
+        local newText = string.format(
+            "Full Moon Status\nTime To Start (Night/Full Moon): %s\nPlayers In Server: %d\nTime To End (Night/Full Moon): %s\nMoon Status: 8/8 [Time: %s]\nPhase: %s (%s)",
+            S2T(ts), #P:GetPlayers(), S2T(te), HMS(game.Lighting.ClockTime), ps, tostring(pv or "N/A")
+        )
+        if lastText ~= newText then
+            Lb.Text = newText
+            lastText = newText
+        end
+        if not G.Enabled then G.Enabled = true end
+    end
+
     task.spawn(function()
-        while getgenv().JoinV4MoonUIGeneration == generation do
+        while env.JoinV4MoonUIGeneration == generation do
             pcall(Upd)
-            task.wait(1)
+            local interval = tonumber(env.JoinV4MoonGUIInterval) or 2
+            task.wait(math.clamp(interval, 1, 30))
         end
     end)
 end
