@@ -787,10 +787,28 @@ do
         return false
     end
 
-    -- POLL LOOP
+    -- POLL LOOP: only helpers use the lighter polling interval.
+    -- Countdown/fire timing remains controlled by waitForSharedFireTime.
     task.spawn(function()
-        while task.wait(V3_FILE_POLL) do
+        local pollInterval = isAlly and 0.10 or V3_FILE_POLL
+        local sampleAt, samples, totalMs, peakMs = tick(), 0, 0, 0
+        while task.wait(pollInterval) do
+            local debugPerf = isAlly and getgenv().JoinV4PerfDebug == true
+            local started = debugPerf and tick() or nil
             pcall(tryActivateAbility)
+            if debugPerf and started then
+                local elapsed = (tick() - started) * 1000
+                samples = samples + 1
+                totalMs = totalMs + elapsed
+                peakMs = math.max(peakMs, elapsed)
+                if tick() - sampleAt >= 10 then
+                    print(string.format("[JoinV4Perf][TurnV3] FM=%s calls=%d avg=%.2fms peak=%.2fms",
+                        tostring(isnight() and isfullmoon()), samples, totalMs / samples, peakMs))
+                    sampleAt, samples, totalMs, peakMs = tick(), 0, 0, 0
+                end
+            else
+                sampleAt, samples, totalMs, peakMs = tick(), 0, 0, 0
+            end
         end
     end)
 
