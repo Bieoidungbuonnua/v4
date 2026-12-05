@@ -6,7 +6,7 @@ local _Players_init = game:GetService("Players")
 local _LP_init = _Players_init.LocalPlayer
 while not _LP_init do
     task.wait(0.1)
-    _LP_init = _Players_init.LocalPlayera
+    _LP_init = _Players_init.LocalPlayer
 end
 
 pcall(function()
@@ -28,6 +28,44 @@ end
 if not kaiEnsureFolder(KAI_WORKSPACE) then
     warn("[Kaiv4mix] Cannot create private workspace; script stopped.")
     return
+end
+
+-- Versioned private state protocol. No bare boolean, TXT or JSON status files.
+local KAI_STATE = KAI_WORKSPACE .. "/StateV2"
+if not kaiEnsureFolder(KAI_STATE) then
+    warn("[Kaiv4mix] Cannot create StateV2; script stopped.")
+    return
+end
+local KaiHttp = game:GetService("HttpService")
+local function kaiValidPath(path)
+    return type(path) == "string"
+        and path:sub(1, #KAI_STATE + 1) == KAI_STATE .. "/"
+        and path:sub(-4) == ".kvm"
+        and not path:find("..", 1, true)
+        and not path:find("\\", 1, true)
+end
+local function kaiWriteState(path, data)
+    if not kaiValidPath(path) or type(data) ~= "table" then return false end
+    local ok, result = pcall(function()
+        return writefile(path, "KAIV4MIX/2 " .. path .. "\n" .. KaiHttp:JSONEncode(data))
+    end)
+    return ok and result ~= false
+end
+local function kaiReadState(path)
+    if not kaiValidPath(path) then return nil end
+    local ok, data = pcall(function()
+        if not isfile(path) then return nil end
+        local raw = readfile(path)
+        local header = "KAIV4MIX/2 " .. path .. "\n"
+        if type(raw) ~= "string" or raw:sub(1, #header) ~= header then return nil end
+        return KaiHttp:JSONDecode(raw:sub(#header + 1))
+    end)
+    if ok and type(data) == "table" then return data end
+    return nil
+end
+local function kaiFresh(t, ttl)
+    local n = tonumber(t)
+    return n ~= nil and os.time() >= n and os.time() - n <= ttl
 end
 
 -- ══════════════════════════════════════════════════════════════════
@@ -294,7 +332,7 @@ do
     local V3_FIRE_COUNT     = 3
     local V3_FIRE_INTERVAL  = 0.05
     local V3_DOOR_DIST      = 65
-    local FILE_ROOT         = KAI_WORKSPACE .. "/TurnV3"
+    local FILE_ROOT         = KAI_STATE .. "/TurnV3"
 
     -- SERVICES
     local Players           = game:GetService("Players")
@@ -353,16 +391,31 @@ do
     end
 
     local function safeReadJson(path)
-        if not FILE_SYNC_AVAILABLE or not isfile(path) then return nil end
-        local ok, data = pcall(function() return HttpService:JSONDecode(readfile(path)) end)
-        if ok and type(data) == "table" then return data end
-        return nil
+        if not FILE_SYNC_AVAILABLE then return nil end
+        local data = kaiReadState(path)
+        if not data then return nil end
+        if data.ready ~= nil then
+            if data.ready ~= 0 and data.ready ~= 1 then return nil end
+            data.ready = data.ready == 1
+        end
+        if data.near_door ~= nil then
+            if data.near_door ~= 0 and data.near_door ~= 1 then return nil end
+            data.near_door = data.near_door == 1
+        end
+        return data
     end
 
     local function safeWriteJson(path, data)
         if not FILE_SYNC_AVAILABLE then return false end
-        local ok = pcall(function() writefile(path, HttpService:JSONEncode(data)) end)
-        return ok
+        local payload = {}
+        for k, v in pairs(data) do
+            if type(v) == "boolean" then
+                payload[k] = v and 1 or 0
+            else
+                payload[k] = v
+            end
+        end
+        return kaiWriteState(path, payload)
     end
 
     local function sanitize(s)
@@ -380,12 +433,12 @@ do
 
     local function ownReadyPath()
         local f = groupFolder(); if not f then return nil end
-        return f .. "/ready_" .. sanitize(USERNAME) .. ".json"
+        return f .. "/ready_" .. sanitize(USERNAME) .. ".kvm"
     end
 
     local function commandPath()
         local f = groupFolder(); if not f then return nil end
-        return f .. "/command.json"
+        return f .. "/trial_command.kvm"
     end
 
     -- STATE
@@ -520,7 +573,8 @@ do
             local path = ownReadyPath()
             if not path then return false end
             local prev = safeReadJson(path)
-            if prev and tostring(prev.fired_round or "") ~= "" then
+            if prev and tostring(prev.job_id or "") == tostring(game.JobId)
+                and prev.username == USERNAME and tostring(prev.fired_round or "") ~= "" then
                 handledRoundId = tostring(prev.fired_round)
             end
         end
@@ -571,10 +625,11 @@ do
         for _, name in ipairs(LOCAL_HELPERS) do
             if Players:FindFirstChild(name) then
                 total = total + 1
-                local path = folder .. "/ready_" .. sanitize(name) .. ".json"
+                local path = folder .. "/ready_" .. sanitize(name) .. ".kvm"
                 local data = safeReadJson(path)
                 local valid = data
                     and tostring(data.job_id or "") == tostring(game.JobId)
+                    and data.username == name
                     and data.ready == true
                     and tonumber(data.updated_at)
                     and math.abs(now - tonumber(data.updated_at)) <= V3_READY_FRESH
@@ -1683,13 +1738,13 @@ end
 
     -- ════════════════════════════════════════════════════════════════
     -- PRESENCE + RESERVATION CUC BO (file trong workspace, cung may)
-    -- Moi helper ghi jv4_pres_<ten>.json (jobid, group, since = luc vao server nay)
-    -- HopFM ghi jv4_res_<group>.json (jobid dang dat cho de nhay toi)
+    -- Moi helper ghi presence_<ten>.kvm (jobid, group, since = luc vao server nay)
+    -- HopFM ghi reservation_<group>.kvm (jobid dang dat cho de nhay toi)
     -- Ket hop voi Players that trong server de biet helper group khac co o day khong
     -- ════════════════════════════════════════════════════════════════
-    local PRES_PREFIX = KAI_WORKSPACE .. "/jv4_pres_"
-    local RES_PREFIX  = KAI_WORKSPACE .. "/jv4_res_"
-    local FM_PENDING_PATH = KAI_WORKSPACE .. "/jv4_fmhop_pending_" .. tostring(Player.UserId) .. ".txt"
+    local PRES_PREFIX = KAI_STATE .. "/presence_"
+    local RES_PREFIX  = KAI_STATE .. "/reservation_"
+    local FM_PENDING_PATH = KAI_STATE .. "/hop_ticket_" .. tostring(Player.UserId) .. ".kvm"
     local PRES_FRESH  = 5     -- presence cu hon 5s = khong con o do
     local RES_FRESH   = 30    -- dat cho cu hon 30s = het han
     local _presJob    = nil
@@ -1700,18 +1755,11 @@ end
     end
 
     local function wsRead(path)
-        local ok, data = pcall(function()
-            if type(isfile) == "function" and isfile(path) then return readfile(path) end
-            return nil
-        end)
-        if not ok or type(data) ~= "string" or data == "" then return nil end
-        local ok2, tbl = pcall(function() return HttpService:JSONDecode(data) end)
-        if ok2 and type(tbl) == "table" then return tbl end
-        return nil
+        return kaiReadState(path)
     end
 
     local function wsWrite(path, tbl)
-        pcall(function() writefile(path, HttpService:JSONEncode(tbl)) end)
+        return kaiWriteState(path, tbl)
     end
 
     -- since = thoi diem vao jobId hien tai (doi jobId thi reset)
@@ -1726,7 +1774,7 @@ end
     local function writePresence()
         if not isHelper then return end
         refreshPresence()
-        wsWrite(PRES_PREFIX .. wsSanitize(USERNAME) .. ".json", {
+        wsWrite(PRES_PREFIX .. wsSanitize(USERNAME) .. ".kvm", {
             user   = USERNAME,
             group  = tostring(MY_GROUP_NOTE or ""):lower(),
             role   = isHopFM and "hopfm" or "helper",
@@ -1779,10 +1827,10 @@ end
                     end
                 end
                 if grp then
-                    local rec = wsRead(PRES_PREFIX .. wsSanitize(p.Name) .. ".json")
+                    local rec = wsRead(PRES_PREFIX .. wsSanitize(p.Name) .. ".kvm")
                     local since = nil
                     if rec and tostring(rec.jobid) == tostring(game.JobId)
-                        and (os.time() - (tonumber(rec.t) or 0)) <= PRES_FRESH then
+                        and kaiFresh(rec.t, PRES_FRESH) then
                         since = tonumber(rec.since)
                     end
                     table.insert(out, { name = p.Name, group = grp, since = since })
@@ -1815,8 +1863,8 @@ end
         for i, note in ipairs(noteList) do
             local n = trim(note or ("group" .. i)):lower()
             if n ~= "" and n ~= myNote then
-                local rec = wsRead(RES_PREFIX .. wsSanitize(n) .. ".json")
-                if rec and tostring(rec.jobid or "") ~= "" and (now - (tonumber(rec.t) or 0)) <= RES_FRESH then
+                local rec = wsRead(RES_PREFIX .. wsSanitize(n) .. ".kvm")
+                if rec and tostring(rec.jobid or "") ~= "" and kaiFresh(rec.t, RES_FRESH) then
                     out[tostring(rec.jobid)] = { group = n, user = tostring(rec.user or "") }
                 end
             end
@@ -1829,9 +1877,9 @@ end
         local blocked = {}
         local curJob = tostring(game.JobId)
         for _, info in pairs(buildOtherHelperMap()) do
-            local rec = wsRead(PRES_PREFIX .. wsSanitize(info.name) .. ".json")
+            local rec = wsRead(PRES_PREFIX .. wsSanitize(info.name) .. ".kvm")
             if rec and tostring(rec.jobid or "") ~= "" and tostring(rec.jobid) ~= curJob
-                and (os.time() - (tonumber(rec.t) or 0)) <= PRES_FRESH then
+                and kaiFresh(rec.t, PRES_FRESH) then
                 blocked[tostring(rec.jobid)] = "helper " .. info.name .. " (" .. info.group .. ")"
             end
         end
@@ -1842,7 +1890,7 @@ end
     end
 
     local function resPath()
-        return RES_PREFIX .. wsSanitize(tostring(MY_GROUP_NOTE or USERNAME):lower()) .. ".json"
+        return RES_PREFIX .. wsSanitize(tostring(MY_GROUP_NOTE or USERNAME):lower()) .. ".kvm"
     end
 
     local function writeReservation(jid)
@@ -2229,7 +2277,7 @@ end
         return
     end
 
-    -- PRESENCE: moi helper ghi file jv4_pres_<ten>.json moi giay
+    -- PRESENCE: moi helper ghi file presence_<ten>.kvm moi giay
     if isHelper then
         task.spawn(function()
             while task.wait(1) do pcall(writePresence) end
@@ -2250,21 +2298,25 @@ end
             -- ══════════════════════════════════════════════════════════════
             -- Cross-group HopFM conflict detection (file-based, cung may)
             -- Moi HopFM ghi jobId ra file. Group khac doc de tranh trung server.
-            -- File: jv4_hopfm_g{groupIdx}.txt | Content: jobId hoac ""
+            -- File: group_job_{groupIdx}.kvm | Content: jobId hoac ""
             -- ══════════════════════════════════════════════════════════════
             local _myGrpIdx  = AllHopFMSet[USERNAME] or 999
             local _numGroups = #helperGroups
-            local CXFILE_PFX = KAI_WORKSPACE .. "/jv4_hopfm_g"
+            local CXFILE_PFX = KAI_STATE .. "/group_job_"
 
             -- Ghi jobId cua minh (khi dang FM/pre-FM) hoac "" (khi seeking)
             local lastWrittenHopFMJobId = nil
+            local lastWrittenHopFMAt = 0
             local function writeHopFMJobIdFile(jobId)
                 local value = tostring(jobId or "")
-                if lastWrittenHopFMJobId == value then return end
-                local ok = pcall(function()
-                    writefile(CXFILE_PFX .. _myGrpIdx .. ".txt", value)
-                end)
-                if ok then lastWrittenHopFMJobId = value end
+                if lastWrittenHopFMJobId == value and tick() - lastWrittenHopFMAt < 3 then return end
+                local ok = kaiWriteState(CXFILE_PFX .. _myGrpIdx .. ".kvm", {
+                    group = _myGrpIdx, jobid = value, t = os.time(),
+                })
+                if ok then
+                    lastWrittenHopFMJobId = value
+                    lastWrittenHopFMAt = tick()
+                end
             end
 
             -- Doc jobId cua cac HopFM group KHAC tu file; tra ve {[gi] = jobId}
@@ -2273,10 +2325,10 @@ end
                 for gi = 1, _numGroups do
                     if gi ~= _myGrpIdx then
                         pcall(function()
-                            local fname = CXFILE_PFX .. gi .. ".txt"
-                            if isfile(fname) then
-                                local jid = (readfile(fname) or ""):gsub("^%s+",""):gsub("%s+$","")
-                                if jid ~= "" then out[gi] = jid end
+                            local rec = kaiReadState(CXFILE_PFX .. gi .. ".kvm")
+                            if rec and rec.group == gi and kaiFresh(rec.t, 15)
+                                and type(rec.jobid) == "string" and rec.jobid ~= "" then
+                                out[gi] = rec.jobid
                             end
                         end)
                     end
@@ -2436,7 +2488,11 @@ end
                             isHopping = true
                             setStatus("Hop FM: " .. hopT:sub(1,8) .. "...")
                             writeHopFMJobIdFile("")
-                            pcall(function() writefile(FM_PENDING_PATH, "true") end)
+                            kaiWriteState(FM_PENDING_PATH, {
+                                state = "pending", uid = tostring(Player.UserId),
+                                target = tostring(hopT), source = tostring(game.JobId),
+                                place = tostring(game.PlaceId), t = os.time(),
+                            })
                             task.spawn(function()
                                 hopTo(hopT, game.PlaceId)
                                 task.wait(12)
@@ -2471,11 +2527,20 @@ end
         task.spawn(function()
             task.wait(HOP_STARTUP_DELAY + 1)
             pcall(function()
-                if isfile(FM_PENDING_PATH) and readfile(FM_PENDING_PATH) == "true" then
-                    fmHopPending = true
-                    writefile(FM_PENDING_PATH, "false")
-                    fmPendingCheckAt = tick() + 20
-                    setStatus("FM server settling...")
+                local ticket = kaiReadState(FM_PENDING_PATH)
+                if ticket and ticket.state == "pending"
+                    and ticket.uid == tostring(Player.UserId)
+                    and ticket.target == tostring(game.JobId)
+                    and ticket.source ~= tostring(game.JobId)
+                    and ticket.place == tostring(game.PlaceId)
+                    and kaiFresh(ticket.t, 180) then
+                    -- Consume only a ticket for this account and actual destination.
+                    ticket.state = "consumed"
+                    if kaiWriteState(FM_PENDING_PATH, ticket) then
+                        fmHopPending = true
+                        fmPendingCheckAt = tick() + 20
+                        setStatus("FM server settling...")
+                    end
                 end
             end)
 
