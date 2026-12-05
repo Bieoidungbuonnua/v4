@@ -9,11 +9,25 @@ while not _LP_init do
     _LP_init = _Players_init.LocalPlayer
 end
 
-pcall(function()
-    if not _LP_init:FindFirstChild("DataLoaded") then
-        _LP_init:WaitForChild("DataLoaded", 15)
-    end
-end)
+-- DataLoaded alone does not guarantee Player.Data has replicated.
+local function kaiPlayerReady(player)
+    return player ~= nil and player == _Players_init.LocalPlayer
+        and player.Parent == _Players_init
+        and player:FindFirstChild("DataLoaded") ~= nil
+        and player:FindFirstChild("Data") ~= nil
+end
+local function kaiWaitPlayerData(player, timeout)
+    local deadline = tick() + timeout
+    repeat
+        if kaiPlayerReady(player) then return true end
+        task.wait(0.5)
+    until tick() >= deadline or player.Parent ~= _Players_init
+    return kaiPlayerReady(player)
+end
+if not kaiWaitPlayerData(_LP_init, 90) then
+    warn("[Kaiv4mix] Player.Data/DataLoaded unavailable; startup stopped safely.")
+    return
+end
 
 -- Dedicated local workspace for this script. Never fall back to workspace root.
 local KAI_WORKSPACE = "Kaiv4mix"
@@ -317,8 +331,15 @@ do
     end
 
     task.spawn(function()
+        if not kaiWaitPlayerData(player, 90) then
+            warn("[Kaiv4mix] Banana startup deferred: Player.Data unavailable.")
+            return
+        end
         getgenv().Custom = true
-loadstring(game:HttpGet("https://raw.githubusercontent.com/Bieoidungbuonnua/v4/refs/heads/main/ccc.lua"))()
+        local ok, err = pcall(function()
+            loadstring(game:HttpGet("https://raw.githubusercontent.com/Bieoidungbuonnua/v4/refs/heads/main/ccc.lua"))()
+        end)
+        if not ok then warn("[Kaiv4mix][Banana startup] " .. tostring(err)) end
     end)
 end
 
@@ -2276,6 +2297,43 @@ end
         setStatus("Not in config - idle")
         return
     end
+
+    -- Yummy compatibility: heartbeat reports actual loaded client liveness.
+    -- This is the sole intentional exception to the private .kvm workspace.
+    -- Do not overwrite the ordinary username.json file or any other account.
+    local yummyPath = USERNAME .. "_checkyum.json"
+    local yummyGeneration = (tonumber(getgenv().Kaiv4mixYummyGeneration) or 0) + 1
+    getgenv().Kaiv4mixYummyGeneration = yummyGeneration
+    local function refreshYummyHeartbeat()
+        if not game:IsLoaded() or not kaiPlayerReady(Player) then return end
+        local now = os.time()
+        -- Respect a fresh heartbeat already published by the original integration.
+        local ok, current = pcall(function()
+            if isfile(yummyPath) then return HttpService:JSONDecode(readfile(yummyPath)) end
+        end)
+        if ok and type(current) == "table" and current.playerName == USERNAME
+            and type(current.time) == "string"
+            and current.time >= os.date("!%Y-%m-%dT%H:%M:%SZ", now - 10)
+            and current.time <= os.date("!%Y-%m-%dT%H:%M:%SZ", now) then
+            return
+        end
+        return writefile(yummyPath, HttpService:JSONEncode({
+            playerName = USERNAME,
+            time = os.date("!%Y-%m-%dT%H:%M:%SZ", now),
+        }))
+    end
+    task.spawn(function()
+        local lastWarn = -math.huge
+        while getgenv().Kaiv4mixYummyGeneration == yummyGeneration
+            and Player == _Players_init.LocalPlayer and Player.Parent == _Players_init do
+            local ok, err = pcall(refreshYummyHeartbeat)
+            if not ok and tick() - lastWarn >= 30 then
+                lastWarn = tick()
+                warn("[Kaiv4mix][Yummy heartbeat] " .. tostring(err))
+            end
+            task.wait(5)
+        end
+    end)
 
     -- PRESENCE: moi helper ghi file presence_<ten>.kvm moi giay
     if isHelper then
