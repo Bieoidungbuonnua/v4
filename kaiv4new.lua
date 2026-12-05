@@ -2656,9 +2656,12 @@ end
             task.wait(HOP_STARTUP_DELAY + 2)
             local lastHopTMain  = ""
             local lastHopAtMain = 0
+            local nextMainHopAt = 0
+            local lastMainErrorAt = -math.huge
+            local MAIN_HOP_RETRY = 10
 
             while task.wait(1.5) do
-                pcall(function()
+                local ok, err = pcall(function()
                     local resp = syncToAPI()
                     if resp and resp.group and type(resp.group.id) == "string" and resp.group.id ~= "" then
                         local assignedId = trim(resp.group.id)
@@ -2681,9 +2684,8 @@ end
                     updateV4Cache()
                     local v4s = _v4Cache
 
-                    if v4s and v4s.needsTraining == false and v4s.needsPurchase == false then
-                        rawset(getgenv(), "isCurrentlyTraining", nil)
-                    end
+                    -- Do not clear another script's shared training/farm state.
+                    -- JoinV4 uses its own V4 cache to decide whether it may join.
 
                     local skipHop    = false
                     local skipReason = ""
@@ -2814,22 +2816,26 @@ end
                     end
 
                     local nowTick = tick()
-                    if fmJobId ~= lastHopTMain then
-                        lastHopAtMain = nowTick; lastHopTMain = fmJobId
-                        setStatus("Join FM (all helpers ready)...")
-                        hopTo(fmJobId, fmPlaceId, true); task.wait(0.5)
-                    else
-                        local el = nowTick - lastHopAtMain
-                        if el >= 8 then
-                            setStatus("Join timeout - retry")
-                            lastHopTMain = ""; lastHopAtMain = 0
-                        else
-                            setStatus("Retry join: " .. fmJobId:sub(1,8) .. "...")
-                            hopTo(fmJobId, fmPlaceId, true); task.wait(0.5)
-                        end
+                    -- Wait for a slot without repeatedly requesting teleport.
+                    -- The cooldown survives group reassignments and target changes.
+                    if nowTick < nextMainHopAt then
+                        setStatus("Waiting join slot (" .. math.ceil(nextMainHopAt - nowTick) .. "s)...")
+                        return
+                    end
+                    lastHopAtMain = nowTick
+                    lastHopTMain = fmJobId
+                    nextMainHopAt = nowTick + MAIN_HOP_RETRY
+                    setStatus("Join FM (all helpers ready)...")
+                    local sent, reason = hopTo(fmJobId, fmPlaceId, true)
+                    if not sent then
+                        setStatus("Waiting join slot: " .. tostring(reason or "retry"))
                     end
 
                 end)
+                if not ok and tick() - lastMainErrorAt >= 15 then
+                    lastMainErrorAt = tick()
+                    warn("[Kaiv4mix][Main] " .. tostring(err))
+                end
             end
         end)
     end
