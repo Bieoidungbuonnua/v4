@@ -6,7 +6,7 @@ local _Players_init = game:GetService("Players")
 local _LP_init = _Players_init.LocalPlayer
 while not _LP_init do
     task.wait(0.1)
-    _LP_init = _Players_init.LocalPlayer
+    _LP_init = _Players_init.LocalPlayera
 end
 
 pcall(function()
@@ -14,6 +14,21 @@ pcall(function()
         _LP_init:WaitForChild("DataLoaded", 15)
     end
 end)
+
+-- Dedicated local workspace for this script. Never fall back to workspace root.
+local KAI_WORKSPACE = "Kaiv4mix"
+local function kaiEnsureFolder(path)
+    if type(isfolder) ~= "function" or type(makefolder) ~= "function" then return false end
+    pcall(function()
+        if not isfolder(path) then makefolder(path) end
+    end)
+    local ok, exists = pcall(isfolder, path)
+    return ok and exists == true
+end
+if not kaiEnsureFolder(KAI_WORKSPACE) then
+    warn("[Kaiv4mix] Cannot create private workspace; script stopped.")
+    return
+end
 
 -- ══════════════════════════════════════════════════════════════════
 -- CẤU HÌNH DÙNG CHUNG (Tất cả 3 script tự động nhận từ JoinV4Config)
@@ -279,7 +294,7 @@ do
     local V3_FIRE_COUNT     = 3
     local V3_FIRE_INTERVAL  = 0.05
     local V3_DOOR_DIST      = 65
-    local FILE_ROOT         = "TurnV3"
+    local FILE_ROOT         = KAI_WORKSPACE .. "/TurnV3"
 
     -- SERVICES
     local Players           = game:GetService("Players")
@@ -334,8 +349,7 @@ do
 
     local function safeMakeFolder(path)
         if not FILE_SYNC_AVAILABLE then return false end
-        if isfolder(path) then return true end
-        return pcall(makefolder, path)
+        return kaiEnsureFolder(path)
     end
 
     local function safeReadJson(path)
@@ -1673,8 +1687,9 @@ end
     -- HopFM ghi jv4_res_<group>.json (jobid dang dat cho de nhay toi)
     -- Ket hop voi Players that trong server de biet helper group khac co o day khong
     -- ════════════════════════════════════════════════════════════════
-    local PRES_PREFIX = "jv4_pres_"
-    local RES_PREFIX  = "jv4_res_"
+    local PRES_PREFIX = KAI_WORKSPACE .. "/jv4_pres_"
+    local RES_PREFIX  = KAI_WORKSPACE .. "/jv4_res_"
+    local FM_PENDING_PATH = KAI_WORKSPACE .. "/jv4_fmhop_pending_" .. tostring(Player.UserId) .. ".txt"
     local PRES_FRESH  = 5     -- presence cu hon 5s = khong con o do
     local RES_FRESH   = 30    -- dat cho cu hon 30s = het han
     local _presJob    = nil
@@ -2239,7 +2254,7 @@ end
             -- ══════════════════════════════════════════════════════════════
             local _myGrpIdx  = AllHopFMSet[USERNAME] or 999
             local _numGroups = #helperGroups
-            local CXFILE_PFX = "jv4_hopfm_g"
+            local CXFILE_PFX = KAI_WORKSPACE .. "/jv4_hopfm_g"
 
             -- Ghi jobId cua minh (khi dang FM/pre-FM) hoac "" (khi seeking)
             local lastWrittenHopFMJobId = nil
@@ -2421,7 +2436,7 @@ end
                             isHopping = true
                             setStatus("Hop FM: " .. hopT:sub(1,8) .. "...")
                             writeHopFMJobIdFile("")
-                            pcall(function() writefile("jv4_fmhop_pending.txt", "true") end)
+                            pcall(function() writefile(FM_PENDING_PATH, "true") end)
                             task.spawn(function()
                                 hopTo(hopT, game.PlaceId)
                                 task.wait(12)
@@ -2456,9 +2471,9 @@ end
         task.spawn(function()
             task.wait(HOP_STARTUP_DELAY + 1)
             pcall(function()
-                if isfile("jv4_fmhop_pending.txt") and readfile("jv4_fmhop_pending.txt") == "true" then
+                if isfile(FM_PENDING_PATH) and readfile(FM_PENDING_PATH) == "true" then
                     fmHopPending = true
-                    writefile("jv4_fmhop_pending.txt", "false")
+                    writefile(FM_PENDING_PATH, "false")
                     fmPendingCheckAt = tick() + 20
                     setStatus("FM server settling...")
                 end
