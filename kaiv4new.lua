@@ -322,7 +322,7 @@ do
             ["Auto Finish Train Quest"]                  = true,
             ["Auto Store Fruit"]                         = true,
             ["Select Weapon"]                            = "Melee",
-            ["Auto Turn On V3 Near Door"]                = true,
+            ["Auto Turn On V3 Near Door"]                = false,
             ["Bring Mob Count"]                          = 6,
             ["Auto Click"]                               = true,
             ["Use skill fast dont hold"]                 = true,
